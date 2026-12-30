@@ -1,0 +1,27 @@
+[package]
+name = "rustshot"
+version = "0.3.8"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Clean-room Rust screenshot and screen recording tool for KDE Plasma Wayland (unofficial)"
+
+[[bin]]
+name = "rustshot"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.32", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+zbus = { version = "5", features = ["blocking-api"] }
+png = "0.18"
+# Text annotation rasterization with the system CJK font (already in the
+# dependency closure via epaint; declared directly because we call it).
+ab_glyph = "0.2"
+# Parse the GitHub Releases API JSON for the self-update client. HTTP
+# transport is the system curl (no TLS stack linked into the binary).
+serde_json = "1"
+# Clear FD_CLOEXEC on the PipeWire remote fd so gst-launch inherits it,
+# and send signals to the encoder process.
+libc = "0.2"
+
+[profile.release]
+opt-level = 3

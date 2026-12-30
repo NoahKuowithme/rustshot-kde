@@ -1,0 +1,1748 @@
+//! Screen recording via the xdg-desktop-portal ScreenCast interface
+//! plus PipeWire and a system GStreamer pipeline.
+//!
+//! Interface shape verified against the official portal documentation
+//! (org.freedesktop.portal.ScreenCast, version 6 doc):
+//!
+//!   dest org.freedesktop.portal.Desktop, path /org/freedesktop/portal/desktop
+//!   CreateSession(options a{sv}) -> handle o
+//!     results (Request::Response): session_handle s
+//!   SelectSources(session_handle o, options a{sv}) -> handle o
+//!     options: types u (1=monitor, 2=window, 4=virtual), multiple b,
+//!              cursor_mode u (1=hidden, 2=embedded, 4=metadata)
+//!   Start(session_handle o, parent_window s, options a{sv}) -> handle o
+//!     results: streams a(ua{sv})  (PipeWire node id + properties)
+//!   OpenPipeWireRemote(session_handle o, options a{sv}) -> fd h
+//!   Request::Response(response u, results a{sv})
+//!     response: 0=success, 1=cancelled, 2=ended otherwise
+//!
+//! Encoding shells out to `gst-launch-1.0` with `pipewiresrc` fed the
+//! portal fd + node id. Stopping sends SIGINT to gst-launch (with -e EOS-on-shutdown) so it
+//! pushes EOS and finalizes the container (never SIGKILL). Audio is
+//! optional: system sound from the default sink's monitor source
+//! and/or the microphone, both via `pulsesrc` (PipeWire's PulseAudio
+//! compatibility layer), AAC into MP4 / Opus into WebM; missing audio
+//! components degrade to silent video with an honest notice instead
+//! of failing the recording. While recording, this process stays
+//! resident (necessary); it exits when the recording stops.
+
+use std::collections::HashMap;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use zbus::blocking::{Connection, MessageIterator};
+use zbus::zvariant::{ObjectPath, OwnedFd, OwnedValue, Value};
+
+const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const SCREENCAST_IFACE: &str = "org.freedesktop.portal.ScreenCast";
+const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
+
+pub const SOURCE_MONITOR: u32 = 1;
+pub const SOURCE_WINDOW: u32 = 2;
+
+// ---------------------------------------------------------------------------
+// Encoder detection and pipeline construction
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoder {
+    VaapiH264,
+    X264,
+    OpenH264,
+    Vp9,
+    Vp8,
+}
+
+impl Encoder {
+    pub fn element(self) -> &'static str {
+        match self {
+            Encoder::VaapiH264 => "vaapih264enc",
+            Encoder::X264 => "x264enc",
+            Encoder::OpenH264 => "openh264enc",
+            Encoder::Vp9 => "vp9enc",
+            Encoder::Vp8 => "vp8enc",
+        }
+    }
+    pub fn extension(self) -> &'static str {
+        match self {
+            Encoder::VaapiH264 | Encoder::X264 | Encoder::OpenH264 => "mp4",
+            Encoder::Vp9 | Encoder::Vp8 => "webm",
+        }
+    }
+    /// Elements that must exist for this encoder choice to work.
+    fn required_elements(self) -> &'static [&'static str] {
+        match self {
+            Encoder::VaapiH264 => &["vaapipostproc", "vaapih264enc", "h264parse", "mp4mux"],
+            Encoder::X264 => &["x264enc", "h264parse", "mp4mux"],
+            Encoder::OpenH264 => &["openh264enc", "h264parse", "mp4mux"],
+            Encoder::Vp9 => &["vp9enc", "webmmux"],
+            Encoder::Vp8 => &["vp8enc", "webmmux"],
+        }
+    }
+    /// Video encoder segment (ends at the parser; the caller links
+    /// it into the named muxer so an audio branch can join too).
+    fn video_segment(self) -> Vec<String> {
+        let parts: &[&str] = match self {
+            Encoder::VaapiH264 => &[
+                "vaapipostproc",
+                "!",
+                "vaapih264enc",
+                "rate-control=cbr",
+                "bitrate=8000",
+                "keyframe-period=120",
+                "!",
+                "h264parse",
+            ],
+            Encoder::X264 => &[
+                "x264enc",
+                "tune=zerolatency",
+                "speed-preset=ultrafast",
+                "bitrate=8000",
+                "key-int-max=120",
+                "!",
+                "h264parse",
+            ],
+            Encoder::OpenH264 => &[
+                "openh264enc",
+                "bitrate=8000000",
+                "gop-size=120",
+                "!",
+                "h264parse",
+            ],
+            Encoder::Vp9 => &[
+                "vp9enc",
+                "deadline=1",
+                "cpu-used=5",
+                "target-bitrate=8000000",
+                "keyframe-max-dist=120",
+            ],
+            Encoder::Vp8 => &[
+                "vp8enc",
+                "deadline=1",
+                "cpu-used=5",
+                "target-bitrate=8000000",
+                "keyframe-max-dist=120",
+            ],
+        };
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+    /// Named muxer segment, defined first in the pipeline so the
+    /// video (and optional audio) branches can link into `mux.`.
+    fn mux_segment(self) -> Vec<String> {
+        let parts: &[&str] = match self {
+            Encoder::VaapiH264 | Encoder::X264 | Encoder::OpenH264 => {
+                &["mp4mux", "name=mux", "fragment-duration=1000"]
+            }
+            Encoder::Vp9 | Encoder::Vp8 => &["webmmux", "name=mux"],
+        };
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+    pub fn is_mp4(self) -> bool {
+        self.extension() == "mp4"
+    }
+}
+
+/// Resolved audio branch for one recording: PulseAudio device
+/// names to capture (already validated) plus the encoder/parser
+/// pair for the container. Empty `devices` means silent video.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioPlan {
+    pub devices: Vec<String>,
+    pub encoder_element: &'static str,
+    pub parser_element: &'static str,
+}
+
+impl AudioPlan {
+    pub fn silent() -> Self {
+        AudioPlan {
+            devices: Vec::new(),
+            encoder_element: "",
+            parser_element: "",
+        }
+    }
+    pub fn has_audio(&self) -> bool {
+        !self.devices.is_empty()
+    }
+}
+
+/// PulseAudio device names are interpolated into the gst-launch
+/// argv as `device=<name>`; restrict them to the character set real
+/// device names use (alsa_output.pci-0000_00_1f.3.analog-stereo,
+/// bluez_output.AA_BB..., *.monitor) so a hostile or corrupted
+/// pactl answer can never inject pipeline syntax (`!`, `=`, spaces).
+pub fn valid_device_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn audio_source_chain(device: &str) -> Vec<String> {
+    vec![
+        "pulsesrc".into(),
+        format!("device={device}"),
+        "do-timestamp=true".into(),
+        "!".into(),
+        "queue".into(),
+        "!".into(),
+        "audioconvert".into(),
+        "!".into(),
+        "audioresample".into(),
+        "!".into(),
+        "audio/x-raw,rate=48000,channels=2".into(),
+        "!".into(),
+        "queue".into(),
+    ]
+}
+
+/// Full gst-launch argv (without the program name) for one stream.
+/// Frame rate is capped at 60 via videorate; the cursor is embedded
+/// by the portal stream itself (cursor_mode=2). The named muxer is
+/// defined first so video and audio branches link into `mux.`;
+/// two audio devices mix through a named audiomixer.
+pub fn pipeline_args(
+    encoder: Encoder,
+    fd: i32,
+    node_id: u32,
+    output: &std::path::Path,
+    audio: &AudioPlan,
+) -> Vec<String> {
+    // -e/--eos-on-shutdown is REQUIRED: without it SIGINT stops the
+    // pipeline without EOS and mp4mux never writes the moov atom,
+    // leaving an unreadable (or missing-looking) file.
+    let mut args: Vec<String> = vec!["-e".into()];
+    args.extend(encoder.mux_segment());
+    args.push("!".into());
+    args.push("filesink".into());
+    args.push(format!("location={}", output.display()));
+    if audio.devices.len() > 1 {
+        // Mixer chain defined before the sources that link into it.
+        args.extend([
+            "audiomixer".into(),
+            "name=amix".into(),
+            "!".into(),
+            "queue".into(),
+            "!".into(),
+            audio.encoder_element.into(),
+            "bitrate=160000".into(),
+            "!".into(),
+            audio.parser_element.into(),
+            "!".into(),
+            "queue".into(),
+            "!".into(),
+            "mux.".into(),
+        ]);
+    }
+    args.extend([
+        "pipewiresrc".into(),
+        format!("fd={fd}"),
+        format!("path={node_id}"),
+        "do-timestamp=true".into(),
+        "!".into(),
+        "videorate".into(),
+        "drop-only=true".into(),
+        "!".into(),
+        "video/x-raw,framerate=60/1".into(),
+        "!".into(),
+        "queue".into(),
+        "leaky=downstream".into(),
+        "max-size-buffers=3".into(),
+        "!".into(),
+    ]);
+    // VAAPI uploads raw frames itself (vaapipostproc); a CPU
+    // videoconvert at full game resolution/framerate before it
+    // steals cores from the game for nothing. Software encoders
+    // still need the convert to I420.
+    if encoder != Encoder::VaapiH264 {
+        args.extend(["videoconvert".into(), "!".into(), "queue".into(), "!".into()]);
+    }
+    args.extend(encoder.video_segment());
+    args.extend(["!".into(), "queue".into(), "!".into(), "mux.".into()]);
+    match audio.devices.len() {
+        0 => {}
+        1 => {
+            args.extend(audio_source_chain(&audio.devices[0]));
+            args.extend([
+                "!".into(),
+                audio.encoder_element.into(),
+                "bitrate=160000".into(),
+                "!".into(),
+                audio.parser_element.into(),
+                "!".into(),
+                "queue".into(),
+                "!".into(),
+                "mux.".into(),
+            ]);
+        }
+        _ => {
+            for device in &audio.devices {
+                args.extend(audio_source_chain(device));
+                args.extend(["!".into(), "amix.".into()]);
+            }
+        }
+    }
+    args
+}
+
+fn gst_element_available(element: &str) -> bool {
+    std::process::Command::new("gst-inspect-1.0")
+        .arg(element)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn command_available(cmd: &str) -> bool {
+    std::process::Command::new(cmd)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Clone)]
+pub struct RecordAvailability {
+    pub gst_launch: bool,
+    pub pipewire_src: bool,
+    pub encoder: Option<Encoder>,
+    /// Human-readable list of what is missing (empty when usable).
+    pub missing: Vec<String>,
+}
+
+impl RecordAvailability {
+    pub fn usable(&self) -> bool {
+        self.missing.is_empty()
+    }
+}
+
+/// Probe gst-launch/pipewiresrc/encoders. Encoder preference:
+/// vaapih264enc (hardware) > x264enc > openh264enc (MP4) >
+/// vp9enc > vp8enc (WebM).
+pub fn detect_availability() -> RecordAvailability {
+    let gst_launch = command_available("gst-launch-1.0");
+    let mut missing = Vec::new();
+    if !gst_launch {
+        missing.push("gst-launch-1.0（gstreamer1.0-tools）".to_string());
+        return RecordAvailability {
+            gst_launch,
+            pipewire_src: false,
+            encoder: None,
+            missing,
+        };
+    }
+    let pipewire_src = gst_element_available("pipewiresrc");
+    if !pipewire_src {
+        missing.push("pipewiresrc（gstreamer1.0-pipewire）".to_string());
+    }
+    for element in ["videorate", "videoconvert", "queue", "filesink"] {
+        if !gst_element_available(element) {
+            missing.push(format!("{element}（gstreamer1.0-plugins-base）"));
+        }
+    }
+    let encoder = [
+        Encoder::VaapiH264,
+        Encoder::X264,
+        Encoder::OpenH264,
+        Encoder::Vp9,
+        Encoder::Vp8,
+    ]
+    .into_iter()
+    .find(|enc| {
+        enc.required_elements()
+            .iter()
+            .all(|e| gst_element_available(e))
+    });
+    if encoder.is_none() {
+        missing.push(
+            "可用的影像編碼器（vaapih264enc/x264enc/openh264enc/vp9enc/vp8enc，\
+             見 gstreamer1.0-plugins-good / -bad / -ugly / vaapi）"
+                .to_string(),
+        );
+    }
+    RecordAvailability {
+        gst_launch,
+        pipewire_src,
+        encoder,
+        missing,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Audio source detection (system monitor + microphone via pulsesrc)
+// ---------------------------------------------------------------------------
+
+/// What the audio side of the system offers right now. Probed with
+/// pactl (default sink/source names) and gst-inspect (elements).
+#[derive(Debug, Clone)]
+pub struct AudioAvailability {
+    pub pactl: bool,
+    pub default_sink: Option<String>,
+    pub default_source: Option<String>,
+    pub pulsesrc: bool,
+    /// First available AAC encoder for MP4 (avenc_aac preferred).
+    pub aac_encoder: Option<&'static str>,
+    pub opus_encoder: bool,
+}
+
+fn pactl_default(kind: &str) -> Option<String> {
+    let out = std::process::Command::new("pactl")
+        .arg(kind)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if valid_device_name(&name) {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+pub fn detect_audio() -> AudioAvailability {
+    let pactl = command_available("pactl");
+    let (default_sink, default_source) = if pactl {
+        (
+            pactl_default("get-default-sink"),
+            pactl_default("get-default-source"),
+        )
+    } else {
+        (None, None)
+    };
+    let aac_encoder = ["avenc_aac", "fdkaacenc", "voaacenc"]
+        .into_iter()
+        .find(|e| gst_element_available(e));
+    AudioAvailability {
+        pactl,
+        default_sink,
+        default_source,
+        pulsesrc: gst_element_available("pulsesrc"),
+        aac_encoder,
+        opus_encoder: gst_element_available("opusenc"),
+    }
+}
+
+/// Resolve the requested audio sources into a concrete plan.
+/// Anything missing (pactl, device, pulsesrc, encoder, mixer)
+/// degrades that source away and reports why, so recording never
+/// fails just because audio is unavailable; the caller surfaces
+/// the reason in the capsule/terminal/notification.
+pub fn resolve_audio_plan(
+    want_system: bool,
+    want_mic: bool,
+    encoder: Encoder,
+    avail: &AudioAvailability,
+) -> (AudioPlan, Option<String>) {
+    if !want_system && !want_mic {
+        return (AudioPlan::silent(), None);
+    }
+    let mut problems: Vec<String> = Vec::new();
+    if !avail.pactl {
+        problems.push("找不到 pactl（pulseaudio-utils）".to_string());
+    }
+    if !avail.pulsesrc {
+        problems.push("pulsesrc 不可用（gstreamer1.0-pulseaudio）".to_string());
+    }
+    for element in ["audioconvert", "audioresample"] {
+        if !gst_element_available(element) {
+            problems.push(format!("{element} 不可用（gstreamer1.0-plugins-base）"));
+        }
+    }
+    let (encoder_element, parser_element) = if encoder.is_mp4() {
+        match avail.aac_encoder {
+            Some(enc) if gst_element_available("aacparse") => (enc, "aacparse"),
+            _ => {
+                problems.push("沒有 AAC 編碼器（gstreamer1.0-libav 提供 avenc_aac）".to_string());
+                ("", "")
+            }
+        }
+    } else if avail.opus_encoder && gst_element_available("opusparse") {
+        ("opusenc", "opusparse")
+    } else {
+        problems.push("沒有 Opus 編碼器（gstreamer1.0-plugins-base）".to_string());
+        ("", "")
+    };
+    let mut devices: Vec<String> = Vec::new();
+    if want_system {
+        match &avail.default_sink {
+            Some(sink) => devices.push(format!("{sink}.monitor")),
+            None => problems.push("讀不到預設輸出裝置（pactl get-default-sink）".to_string()),
+        }
+    }
+    if want_mic {
+        match &avail.default_source {
+            Some(source) => devices.push(source.clone()),
+            None => problems.push("讀不到預設麥克風（pactl get-default-source）".to_string()),
+        }
+    }
+    if devices.len() > 1 && !gst_element_available("audiomixer") {
+        problems.push("audiomixer 不可用，無法混音（gstreamer1.0-plugins-base）".to_string());
+        devices.truncate(1);
+    }
+    if devices.is_empty() || encoder_element.is_empty() || !avail.pulsesrc {
+        let reason = if problems.is_empty() {
+            "音訊來源不可用".to_string()
+        } else {
+            problems.join("、")
+        };
+        return (AudioPlan::silent(), Some(reason));
+    }
+    let note = if problems.is_empty() {
+        None
+    } else {
+        Some(problems.join("、"))
+    };
+    (
+        AudioPlan {
+            devices,
+            encoder_element,
+            parser_element,
+        },
+        note,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// State file coordination (`rustshot record --stop`)
+// ---------------------------------------------------------------------------
+
+pub fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+pub fn state_path() -> PathBuf {
+    runtime_dir().join("rustshot-record.state")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordState {
+    pub recorder_pid: u32,
+    pub gst_pid: u32,
+    pub output: PathBuf,
+    pub started_unix: u64,
+}
+
+pub fn format_state(state: &RecordState) -> String {
+    format!(
+        "recorder_pid={}\ngst_pid={}\noutput={}\nstarted_unix={}\n",
+        state.recorder_pid,
+        state.gst_pid,
+        state.output.display(),
+        state.started_unix
+    )
+}
+
+pub fn parse_state(content: &str) -> Option<RecordState> {
+    let mut recorder_pid = None;
+    let mut gst_pid = None;
+    let mut output = None;
+    let mut started_unix = 0;
+    for line in content.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "recorder_pid" => recorder_pid = value.trim().parse().ok(),
+            "gst_pid" => gst_pid = value.trim().parse().ok(),
+            "output" => output = Some(PathBuf::from(value.trim())),
+            "started_unix" => started_unix = value.trim().parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    Some(RecordState {
+        recorder_pid: recorder_pid?,
+        gst_pid: gst_pid?,
+        output: output?,
+        started_unix,
+    })
+}
+
+/// Extract the process state character from /proc/<pid>/stat
+/// content. The comm field (field 2) is parenthesized and may
+/// itself contain spaces and parentheses, so the state is the
+/// first token after the LAST ')'. None if unparsable.
+fn proc_stat_state(content: &str) -> Option<char> {
+    let close = content.rfind(')')?;
+    content[close + 1..]
+        .split_whitespace()
+        .next()?
+        .chars()
+        .next()
+}
+
+/// True only if the process exists and is not a zombie. A zombie
+/// (state Z) has already exited: it just has not been reaped by
+/// its parent yet. kill(pid, 0) still succeeds for zombies, which
+/// deadlocked 0.3.4: gst exited on SIGINT, became a zombie child
+/// of the recorder (reaped only after the capsule window closes),
+/// and every pid_alive check kept reporting it alive, so the
+/// capsule never closed and the stop monitor escalated signals
+/// against a corpse. /proc is therefore authoritative; kill(pid, 0)
+/// remains only as a fallback when /proc is unreadable for a
+/// reason other than the process being gone.
+fn pid_alive(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(content) => match proc_stat_state(&content) {
+            // Z = zombie (exited, unreaped); X/x = dead.
+            Some('Z') | Some('X') | Some('x') => false,
+            Some(_) => true,
+            None => unsafe { libc::kill(pid as libc::pid_t, 0) == 0 },
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => unsafe { libc::kill(pid as libc::pid_t, 0) == 0 },
+    }
+}
+
+/// Shared stop request between capsule button, tray icon, window
+/// close, and the escalation monitor thread.
+pub struct StopControl {
+    requested: std::sync::atomic::AtomicBool,
+    /// Signals sent so far: 0 none, 1 SIGINT, 2 SIGTERM, 3 SIGKILL.
+    stage: std::sync::atomic::AtomicU8,
+}
+
+impl StopControl {
+    pub fn new() -> Self {
+        Self {
+            requested: std::sync::atomic::AtomicBool::new(false),
+            stage: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+    pub fn request(&self) {
+        self.requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn requested(&self) -> bool {
+        self.requested.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    pub fn stage(&self) -> u8 {
+        self.stage.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// True once SIGTERM/SIGKILL was needed: EOS finalization was
+    /// not guaranteed, the file may be damaged.
+    pub fn forced(&self) -> bool {
+        self.stage() >= 2
+    }
+}
+
+/// Shared capsule-visibility request: the tray menu asks for the
+/// capsule back while it is auto-hidden (so it is not recorded).
+pub struct CapsuleControl {
+    show_requested: std::sync::atomic::AtomicBool,
+}
+
+impl CapsuleControl {
+    pub fn new() -> Self {
+        CapsuleControl {
+            show_requested: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+    pub fn request_show(&self) {
+        self.show_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn take_show_request(&self) -> bool {
+        self.show_requested
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Pure escalation schedule: SIGINT at once (EOS flush with -e),
+/// SIGTERM after 3 s, SIGKILL after 5 s total. Returns the signal
+/// to send now and the new sent-count, or None.
+pub fn signal_due(elapsed_secs: f64, sent: u8) -> Option<(i32, u8)> {
+    const SCHEDULE: [(f64, i32); 3] = [
+        (0.0, libc::SIGINT),
+        (3.0, libc::SIGTERM),
+        (5.0, libc::SIGKILL),
+    ];
+    let (at, sig) = *SCHEDULE.get(sent as usize)?;
+    if elapsed_secs >= at {
+        Some((sig, sent + 1))
+    } else {
+        None
+    }
+}
+
+/// Monitor thread: once stop is requested, escalate signals until
+/// gst exits. Guarantees the recorder never waits forever.
+fn spawn_stop_monitor(gst_pid: u32, stop: std::sync::Arc<StopControl>) {
+    std::thread::spawn(move || {
+        let mut stop_started: Option<Instant> = None;
+        loop {
+            if !pid_alive(gst_pid) {
+                return;
+            }
+            if stop.requested() {
+                let started = *stop_started.get_or_insert_with(Instant::now);
+                if let Some((sig, sent)) = signal_due(started.elapsed().as_secs_f64(), stop.stage())
+                {
+                    unsafe {
+                        libc::kill(gst_pid as libc::pid_t, sig);
+                    }
+                    stop.stage.store(sent, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+}
+
+/// Stop a recording started elsewhere: SIGINT the gst-launch process so
+/// it flushes EOS and finalizes the file; the recorder process then
+/// cleans up and reports the saved path.
+pub fn stop_recording() -> Result<String, String> {
+    let content = std::fs::read_to_string(state_path())
+        .map_err(|_| "目前沒有進行中的錄影（找不到狀態檔）".to_string())?;
+    let state = parse_state(&content).ok_or("錄影狀態檔內容不正確")?;
+    if !pid_alive(state.gst_pid) {
+        let _ = std::fs::remove_file(state_path());
+        return Err("錄影程序已不在執行，狀態檔已清除".to_string());
+    }
+    // Same escalation as the in-process monitor: SIGINT (EOS with
+    // -e), SIGTERM at 3 s, SIGKILL at 5 s; report what it took.
+    let started = Instant::now();
+    let mut sent = 0u8;
+    loop {
+        if !pid_alive(state.gst_pid) {
+            let how = match sent {
+                0 | 1 => "已正常停止（EOS 收尾）",
+                2 => "已停止（SIGTERM，檔案可能損壞）",
+                _ => "已強制停止（SIGKILL，檔案可能損壞）",
+            };
+            return Ok(format!("{how}，檔案在 {}", state.output.display()));
+        }
+        if started.elapsed() > Duration::from_secs(8) {
+            return Err(format!(
+                "停止失敗：gst 程序 {} 仍在執行，請手動 kill {}",
+                state.gst_pid, state.gst_pid
+            ));
+        }
+        if let Some((sig, next)) = signal_due(started.elapsed().as_secs_f64(), sent) {
+            let rc = unsafe { libc::kill(state.gst_pid as libc::pid_t, sig) };
+            if rc != 0 && pid_alive(state.gst_pid) {
+                return Err(format!(
+                    "送出停止訊號失敗：{}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            sent = next;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Portal ScreenCast session
+// ---------------------------------------------------------------------------
+
+struct PortalSession {
+    conn: Connection,
+    session_handle: String,
+    node_id: u32,
+    fd: OwnedFd,
+}
+
+fn unique_token(tag: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("rustshot_{tag}_{}_{nanos}", std::process::id())
+}
+
+/// Predicted Request object path for a handle_token, per the portal
+/// spec: /org/freedesktop/portal/desktop/request/<sender>/<token>
+/// where <sender> is the unique bus name without ':' and '.' -> '_'.
+fn request_path(unique_name: &str, token: &str) -> String {
+    let sender = unique_name.trim_start_matches(':').replace('.', "_");
+    format!("/org/freedesktop/portal/desktop/request/{sender}/{token}")
+}
+
+/// Call a portal method that answers via Request::Response and wait
+/// for the signal. Subscribes before calling so the response cannot
+/// race past us.
+fn portal_request<B>(
+    conn: &Connection,
+    method: &str,
+    body: &B,
+    token: &str,
+) -> Result<HashMap<String, OwnedValue>, String>
+where
+    B: zbus::export::serde::ser::Serialize + zbus::zvariant::DynamicType,
+{
+    let unique = conn
+        .unique_name()
+        .ok_or("session D-Bus 沒有 unique name")?
+        .to_string();
+    let path = request_path(&unique, token);
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(REQUEST_IFACE)
+        .map_err(|e| e.to_string())?
+        .member("Response")
+        .map_err(|e| e.to_string())?
+        .path(path.as_str())
+        .map_err(|e| e.to_string())?
+        .build();
+    let mut iter = MessageIterator::for_match_rule(rule, conn, Some(4))
+        .map_err(|e| format!("訂閱 portal 回應失敗：{e}"))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let msg = iter.next();
+        let _ = tx.send(msg);
+    });
+
+    conn.call_method(
+        Some(PORTAL_DEST),
+        PORTAL_PATH,
+        Some(SCREENCAST_IFACE),
+        method,
+        body,
+    )
+    .map_err(|e| format!("portal {method} 呼叫失敗：{e}"))?;
+
+    let msg = rx
+        .recv_timeout(Duration::from_secs(180))
+        .map_err(|_| format!("等待 portal {method} 回應逾時"))?
+        .ok_or_else(|| format!("portal {method} 回應串流結束"))?
+        .map_err(|e| format!("portal {method} 回應錯誤：{e}"))?;
+    let (response, results): (u32, HashMap<String, OwnedValue>) = msg
+        .body()
+        .deserialize()
+        .map_err(|e| format!("portal {method} 回應解析失敗：{e}"))?;
+    match response {
+        0 => Ok(results),
+        1 => Err("使用者取消了來源選擇".to_string()),
+        _ => Err(format!("portal {method} 未成功（response={response}）")),
+    }
+}
+
+fn available_cursor_modes(conn: &Connection) -> u32 {
+    let Ok(reply) = conn.call_method(
+        Some(PORTAL_DEST),
+        PORTAL_PATH,
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &(SCREENCAST_IFACE, "AvailableCursorModes"),
+    ) else {
+        return 0;
+    };
+    reply
+        .body()
+        .deserialize::<OwnedValue>()
+        .ok()
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0)
+}
+
+/// Saved portal restore token: with persist_mode the KDE picker
+/// appears once; later recordings restore the same source silently
+/// instead of stealing focus from a fullscreen game every time.
+fn restore_token_path() -> PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("rustshot").join("screencast-restore-token")
+}
+
+fn load_restore_token() -> Option<String> {
+    let token = std::fs::read_to_string(restore_token_path()).ok()?;
+    let token = token.trim().to_string();
+    (!token.is_empty()).then_some(token)
+}
+
+fn save_restore_token(token: &str) {
+    let path = restore_token_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, token);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn open_portal_session(types: u32) -> Result<PortalSession, String> {
+    let conn = Connection::session()
+        .map_err(|e| format!("連不上 session D-Bus：{e}。請在圖形桌面登入後再執行。"))?;
+
+    // CreateSession
+    let token = unique_token("create");
+    let mut options: HashMap<&str, Value> = HashMap::new();
+    options.insert("handle_token", Value::from(token.as_str()));
+    let session_token = unique_token("session");
+    options.insert("session_handle_token", Value::from(session_token.as_str()));
+    let results = portal_request(&conn, "CreateSession", &(options,), &token)?;
+    let session_handle: String = results
+        .get("session_handle")
+        .ok_or("CreateSession 回應缺 session_handle")?
+        .clone()
+        .try_into()
+        .map_err(|_| "session_handle 型別不是字串".to_string())?;
+    let session_path = ObjectPath::try_from(session_handle.as_str())
+        .map_err(|e| format!("session_handle 不是有效 object path：{e}"))?;
+
+    // SelectSources: embedded cursor when the backend offers it.
+    let cursor_mode = if available_cursor_modes(&conn) & 2 != 0 {
+        2
+    } else {
+        1
+    };
+    let token_select = unique_token("select");
+    let mut options: HashMap<&str, Value> = HashMap::new();
+    options.insert("handle_token", Value::from(token_select.as_str()));
+    options.insert("types", Value::U32(types));
+    options.insert("multiple", Value::Bool(false));
+    options.insert("cursor_mode", Value::U32(cursor_mode));
+    // persist_mode=2: remember the source across sessions; the
+    // restore_token from a previous Start skips the picker (and
+    // its focus steal) entirely on later recordings.
+    options.insert("persist_mode", Value::U32(2));
+    if let Some(token) = load_restore_token() {
+        options.insert("restore_token", Value::from(token.as_str()));
+        portal_request(
+            &conn,
+            "SelectSources",
+            &(session_path.clone(), options),
+            &token_select,
+        )?;
+    } else {
+        portal_request(
+            &conn,
+            "SelectSources",
+            &(session_path.clone(), options),
+            &token_select,
+        )?;
+    }
+    // Start: picker appears only without a valid restore token.
+    let token = unique_token("start");
+    let mut options: HashMap<&str, Value> = HashMap::new();
+    options.insert("handle_token", Value::from(token.as_str()));
+    let results = portal_request(&conn, "Start", &(session_path.clone(), "", options), &token)?;
+    if let Some(token) = results
+        .get("restore_token")
+        .and_then(|v| String::try_from(v.clone()).ok())
+    {
+        save_restore_token(&token);
+    }
+    let streams_value = results
+        .get("streams")
+        .ok_or("Start 回應缺 streams")?
+        .clone();
+    let streams: Vec<(u32, HashMap<String, OwnedValue>)> = streams_value
+        .try_into()
+        .map_err(|_| "streams 型別不是 a(ua{sv})".to_string())?;
+    let node_id = streams
+        .first()
+        .map(|(id, _)| *id)
+        .ok_or("portal 沒有回傳任何串流")?;
+
+    // OpenPipeWireRemote: direct reply with the fd.
+    let empty: HashMap<&str, Value> = HashMap::new();
+    let reply = conn
+        .call_method(
+            Some(PORTAL_DEST),
+            PORTAL_PATH,
+            Some(SCREENCAST_IFACE),
+            "OpenPipeWireRemote",
+            &(session_path, empty),
+        )
+        .map_err(|e| format!("OpenPipeWireRemote 失敗：{e}"))?;
+    let fd: OwnedFd = reply
+        .body()
+        .deserialize()
+        .map_err(|e| format!("OpenPipeWireRemote 回應解析失敗：{e}"))?;
+
+    Ok(PortalSession {
+        conn,
+        session_handle,
+        node_id,
+        fd,
+    })
+}
+
+impl PortalSession {
+    fn close(&self) {
+        if let Ok(path) = ObjectPath::try_from(self.session_handle.as_str()) {
+            let _ = self.conn.call_method(
+                Some(PORTAL_DEST),
+                path,
+                Some("org.freedesktop.portal.Session"),
+                "Close",
+                &(),
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recording driver + floating control window
+// ---------------------------------------------------------------------------
+
+struct ControlApp {
+    gst_pid: u32,
+    output: PathBuf,
+    started: Instant,
+    stopping: bool,
+    stop: std::sync::Arc<StopControl>,
+    gst_exited: bool,
+    positioned: bool,
+    has_audio: bool,
+    /// Why audio degraded to silent, if it did (hover text).
+    audio_note: Option<String>,
+    capsule: std::sync::Arc<CapsuleControl>,
+    visible: bool,
+    /// Auto-hide deadline (default: 1s after start so the user sees
+    /// recording began, then the capsule leaves the recording).
+    hide_at: Option<Instant>,
+}
+
+impl eframe::App for ControlApp {
+    fn update(&mut self, ctx: &eframe::egui::Context, _frame: &mut eframe::Frame) {
+        use eframe::egui;
+        if !pid_alive(self.gst_pid) {
+            self.gst_exited = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        // Tray menu can call the auto-hidden capsule back; it then
+        // stays until the hide button is pressed.
+        if self.capsule.take_show_request() {
+            self.visible = true;
+            self.hide_at = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+        if self.visible && !self.stopping {
+            if let Some(at) = self.hide_at {
+                if Instant::now() >= at {
+                    self.visible = false;
+                    self.hide_at = None;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+            }
+        }
+        // Closing the control window means stop, not abandon.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.stopping {
+            self.stop();
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        // Best-effort corner placement: ask for the bottom-right corner
+        // once the monitor size is known. Wayland compositors may ignore
+        // client position requests; the capsule is draggable either way.
+        if !self.positioned {
+            if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
+                let size = egui::vec2(CAPSULE_W, CAPSULE_H);
+                let pos = egui::pos2(
+                    (monitor.x - size.x - 16.0).max(0.0),
+                    (monitor.y - size.y - 16.0).max(0.0),
+                );
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+                self.positioned = true;
+            }
+        }
+        let elapsed = self.started.elapsed().as_secs();
+        // Small translucent capsule: red dot + timer + stop on the first
+        // row, full save path (small, hover for the whole string) below.
+        let frame = egui::Frame::new()
+            .fill(egui::Color32::from_rgba_unmultiplied(16, 19, 27, 222))
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+            ))
+            .corner_radius(18.0)
+            .inner_margin(egui::Margin::symmetric(12, 7));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(egui::Color32::TRANSPARENT))
+            .show(ctx, |ui| {
+                // Register the drag area FIRST: egui hit-tests the
+                // last-added widget on top, so the stop button added
+                // below wins its own clicks. (Registering drag after
+                // the button covered it and swallowed stop clicks.)
+                let drag = ui.interact(
+                    ui.max_rect(),
+                    egui::Id::new("record-capsule-drag"),
+                    egui::Sense::drag(),
+                );
+                if drag.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                let _inner = frame.show(ui, |ui| {
+                    ui.set_width(CAPSULE_W - 24.0);
+                    ui.horizontal(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                        let blink = (elapsed % 2) == 0;
+                        let color = if blink {
+                            egui::Color32::from_rgb(255, 59, 48)
+                        } else {
+                            egui::Color32::from_rgb(120, 30, 26)
+                        };
+                        ui.painter().circle_filled(rect.center(), 5.0, color);
+                        ui.label(
+                            egui::RichText::new(format!("{:02}:{:02}", elapsed / 60, elapsed % 60))
+                                .size(14.0)
+                                .monospace()
+                                .color(egui::Color32::WHITE),
+                        );
+                        let label = if self.has_audio {
+                            "錄影中"
+                        } else {
+                            "錄影中（無聲）"
+                        };
+                        let resp = ui.label(
+                            egui::RichText::new(label)
+                                .size(11.0)
+                                .color(egui::Color32::from_rgb(170, 178, 192)),
+                        );
+                        if let Some(note) = &self.audio_note {
+                            resp.on_hover_text(format!("聲音降級為無聲：{note}"));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if self.stopping {
+                                match self.stop.stage() {
+                                    0 | 1 => "停止中…",
+                                    _ => "強制停止中…",
+                                }
+                            } else {
+                                "■ 停止"
+                            };
+                            let btn = egui::Button::new(
+                                egui::RichText::new(label)
+                                    .size(12.0)
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::from_rgb(198, 40, 49))
+                            .corner_radius(10.0);
+                            if ui.add_enabled(!self.stopping, btn).clicked() {
+                                self.stop();
+                            }
+                            // Hide so the capsule is not recorded;
+                            // tray menu brings it back.
+                            let hide = egui::Button::new(
+                                egui::RichText::new("隱藏")
+                                    .size(12.0)
+                                    .color(egui::Color32::from_rgb(200, 208, 220)),
+                            )
+                            .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24))
+                            .corner_radius(10.0);
+                            if ui.add_enabled(!self.stopping, hide).clicked() {
+                                self.visible = false;
+                                self.hide_at = None;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                            }
+                        });
+                    });
+                    let path = self.output.display().to_string();
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&path)
+                                .size(10.5)
+                                .color(egui::Color32::from_rgb(150, 160, 176)),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&path);
+                });
+            });
+        ctx.request_repaint_after(Duration::from_millis(if self.visible { 250 } else { 1000 }));
+    }
+}
+
+const CAPSULE_W: f32 = 372.0;
+const CAPSULE_H: f32 = 58.0;
+
+impl ControlApp {
+    fn stop(&mut self) {
+        self.stopping = true;
+        self.stop.request();
+    }
+}
+
+/// Arguments for the "recording finished" notification. With actions,
+/// notify-send waits and prints the chosen action id to stdout; the
+/// detached helper below handles the click so the recorder can exit.
+fn notify_args(output: &Path, size: u64, with_actions: bool, has_audio: bool) -> Vec<String> {
+    let body = format!(
+        "{}\n{:.1} MB・{}",
+        output.display(),
+        size as f64 / 1_000_000.0,
+        if has_audio {
+            "含聲音"
+        } else {
+            "只有影像，沒有聲音"
+        }
+    );
+    let mut args = vec![
+        "--app-name=rustshot".to_string(),
+        "--icon=rustshot".to_string(),
+        "--expire-time=30000".to_string(),
+    ];
+    if with_actions {
+        args.push("--action=open-folder=開啟資料夾".to_string());
+        args.push("--action=play=播放影片".to_string());
+    }
+    args.push("rustshot 錄影完成".to_string());
+    args.push(body);
+    args
+}
+
+/// Does this notify-send build support --action? (libnotify >= 0.7.10
+/// does; older builds would error out and show nothing.)
+fn notify_send_supports_actions() -> bool {
+    std::process::Command::new("notify-send")
+        .arg("--help")
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout).contains("--action")
+                || String::from_utf8_lossy(&o.stderr).contains("--action")
+        })
+        .unwrap_or(false)
+}
+
+/// Detached helper (`rustshot __notify-recording <path> <bytes>`):
+/// shows the finished notification and opens the folder or the video
+/// when the user clicks an action. Runs detached so the recorder
+/// process itself exits right after EOS.
+pub fn run_notify_helper(output: &Path, size: u64, has_audio: bool) {
+    let with_actions = notify_send_supports_actions();
+    let result = std::process::Command::new("notify-send")
+        .args(notify_args(output, size, with_actions, has_audio))
+        .output();
+    if let Ok(out) = result {
+        match String::from_utf8_lossy(&out.stdout).trim() {
+            "open-folder" => {
+                if let Some(dir) = output.parent() {
+                    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                }
+            }
+            "play" => {
+                let _ = std::process::Command::new("xdg-open").arg(output).spawn();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Spawn the detached notification helper; fall back to a plain
+/// notification with the full path if re-exec fails.
+fn notify_recording_done(output: &Path, size: u64, has_audio: bool) {
+    let spawned = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe)
+            .arg("__notify-recording")
+            .arg(output)
+            .arg(size.to_string())
+            .arg(if has_audio { "1" } else { "0" })
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    });
+    if spawned.is_err() {
+        let _ = std::process::Command::new("notify-send")
+            .args(notify_args(output, size, false, has_audio))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+/// Per-recording options resolved from config + CLI overrides.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordOptions {
+    pub types: u32,
+    pub system_audio: bool,
+    pub microphone: bool,
+    /// Keep the control capsule visible for the whole recording.
+    /// Default off: it auto-hides after 1s so it is not recorded;
+    /// the tray icon remains for stopping.
+    pub show_capsule: bool,
+}
+
+/// Record one portal-selected source until stopped (capsule button,
+/// tray icon, window close, or `rustshot record --stop`).
+pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
+    let types = opts.types;
+    let availability = detect_availability();
+    if !availability.usable() {
+        return Err(format!(
+            "錄影缺少必要元件：{}。請安裝後再試（deb 版會自動拉入相依套件）。",
+            availability.missing.join("、")
+        ));
+    }
+    let encoder = availability.encoder.unwrap();
+    let audio_avail = detect_audio();
+    let (audio_plan, audio_note) =
+        resolve_audio_plan(opts.system_audio, opts.microphone, encoder, &audio_avail);
+    let has_audio = audio_plan.has_audio();
+    if let Some(note) = &audio_note {
+        eprintln!("rustshot: 聲音部分降級（{note}），錄影繼續。");
+    }
+    if let Ok(content) = std::fs::read_to_string(state_path()) {
+        if let Some(state) = parse_state(&content) {
+            if pid_alive(state.gst_pid) {
+                return Err(format!(
+                    "已經在錄影中（{}），先用 rustshot record --stop 停止",
+                    state.output.display()
+                ));
+            }
+        }
+    }
+
+    let session = open_portal_session(types)?;
+
+    let dir = crate::savepath::default_record_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("無法建立錄影目錄 {}：{e}", dir.display()))?;
+    let output = dir.join(crate::savepath::default_record_filename(
+        encoder.extension(),
+    ));
+
+    // gst-launch must inherit the PipeWire remote fd: clear CLOEXEC.
+    let raw_fd = session.fd.as_raw_fd();
+    unsafe {
+        let flags = libc::fcntl(raw_fd, libc::F_GETFD);
+        if flags >= 0 {
+            libc::fcntl(raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+        }
+    }
+
+    let log_path = runtime_dir().join("rustshot-record.log");
+    let log = std::fs::File::create(&log_path).map_err(|e| format!("無法建立錄影 log：{e}"))?;
+    let log_err = log.try_clone().map_err(|e| e.to_string())?;
+    let args = pipeline_args(encoder, raw_fd, session.node_id, &output, &audio_plan);
+    let mut gst_cmd = std::process::Command::new("gst-launch-1.0");
+    // Encoding must yield to the game: lower scheduling priority
+    // in the child before exec (nice +10, best effort).
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        gst_cmd.pre_exec(|| {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            Ok(())
+        });
+    }
+    let mut child = gst_cmd
+        .args(&args)
+        .stdout(log)
+        .stderr(log_err)
+        .spawn()
+        .map_err(|e| format!("啟動 gst-launch-1.0 失敗：{e}"))?;
+    let gst_pid = child.id();
+    let stop = std::sync::Arc::new(StopControl::new());
+    spawn_stop_monitor(gst_pid, stop.clone());
+    // Confirm gst actually opened the output file (filesink creates
+    // it on first buffer); fail fast with the log if it died early.
+    {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if output.exists() {
+                break;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let _ = std::fs::remove_file(state_path());
+                    let tail = std::fs::read_to_string(&log_path)
+                        .unwrap_or_default()
+                        .lines()
+                        .rev()
+                        .take(5)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return Err(format!(
+                        "錄影啟動失敗（gst exit {}），沒有建立輸出檔 {}。log 尾段：\n{tail}",
+                        status.code().unwrap_or(-1),
+                        output.display()
+                    ));
+                }
+                _ if Instant::now() >= deadline => {
+                    eprintln!(
+                        "rustshot: 警告，輸出檔尚未建立（{}），錄影繼續等待串流…",
+                        output.display()
+                    );
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+
+    let state = RecordState {
+        recorder_pid: std::process::id(),
+        gst_pid,
+        output: output.clone(),
+        started_unix: crate::update::now_unix(),
+    };
+    let _ = std::fs::write(state_path(), format_state(&state));
+    println!(
+        "錄影中（{}）：{} — 停止：系統匣圖示、膠囊按鈕或 rustshot record --stop",
+        if has_audio {
+            "含聲音"
+        } else {
+            "只有影像，沒有聲音"
+        },
+        output.display()
+    );
+
+    // Floating control window; returns when gst exits.
+    let started = Instant::now();
+    // System-tray icon for the recording duration (left click or
+    // right-click menu stops); dropped at the end of run_record.
+    let capsule = std::sync::Arc::new(CapsuleControl::new());
+    let _tray = crate::tray::spawn(
+        output.clone(),
+        started,
+        stop.clone(),
+        capsule.clone(),
+        has_audio,
+    );
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("Rustshot 錄影中")
+            .with_app_id("rustshot")
+            .with_inner_size([CAPSULE_W, CAPSULE_H])
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_resizable(false)
+            // Never steal focus from the game: start inactive, and
+            // hidden entirely unless the user asked for the capsule.
+            .with_active(false)
+            .with_visible(opts.show_capsule),
+        ..Default::default()
+    };
+    let app_output = output.clone();
+    let app_stop = stop.clone();
+    let app_capsule = capsule.clone();
+    let hide_at = if opts.show_capsule {
+        None
+    } else {
+        Some(started + Duration::from_secs(1))
+    };
+    let window_result = eframe::run_native(
+        "rustshot",
+        options,
+        Box::new(move |cc| {
+            crate::overlay::apply_cjk_font(&cc.egui_ctx);
+            // Watcher thread: a hidden capsule may stop receiving
+            // frames, so showing it again (tray menu) and closing it
+            // when gst exits cannot rely on update() alone. egui
+            // Context viewport commands are thread-safe.
+            let ctx = cc.egui_ctx.clone();
+            let watch_capsule = app_capsule.clone();
+            std::thread::spawn(move || loop {
+                if !pid_alive(gst_pid) {
+                    ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+                    ctx.request_repaint();
+                    break;
+                }
+                if watch_capsule.take_show_request() {
+                    // Re-arm for update() to sync its visible flag.
+                    watch_capsule.request_show();
+                    ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
+                    ctx.request_repaint();
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            });
+            Ok(Box::new(ControlApp {
+                gst_pid,
+                output: app_output,
+                started,
+                stopping: false,
+                stop: app_stop,
+                gst_exited: false,
+                positioned: false,
+                has_audio,
+                audio_note,
+                capsule: app_capsule,
+                visible: opts.show_capsule,
+                hide_at: if opts.show_capsule { None } else { hide_at },
+            }))
+        }),
+    );
+    if let Err(e) = window_result {
+        // No control window (e.g. display gone): still stop cleanly.
+        eprintln!("rustshot: 控制窗啟動失敗（{e}），停止錄影中…");
+        stop.request();
+    }
+
+    // Bounded wait: the escalation monitor guarantees SIGKILL by
+    // 5 s after a stop request; never wait forever here.
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if !stop.requested() {
+                    stop.request();
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("等待編碼程序失敗：{e}")),
+        }
+    };
+    let forced = stop.forced();
+    let _ = std::fs::remove_file(state_path());
+    session.close();
+
+    // child.wait() above means gst got SIGINT, pushed EOS, and exited:
+    // the file is finalized. Verify it really landed on disk before
+    // telling the user it saved.
+    let size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        let tail = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .rev()
+            .take(5)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let msg = format!(
+            "錄影失敗（gst exit {}），沒有產出檔案（{}）。log 尾段：\n{tail}",
+            status.code().unwrap_or(-1),
+            output.display()
+        );
+        let _ = std::process::Command::new("notify-send")
+            .args([
+                "--app-name=rustshot",
+                "--icon=rustshot",
+                "--urgency=critical",
+                "rustshot 錄影失敗",
+                &msg,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        return Err(msg);
+    }
+    println!("saved: {} ({} bytes)", output.display(), size);
+    if forced {
+        eprintln!(
+            "rustshot: 錄影被強制停止，檔案可能損壞：{}",
+            output.display()
+        );
+        let _ = std::process::Command::new("notify-send")
+            .args([
+                "--app-name=rustshot",
+                "--icon=rustshot",
+                "--urgency=critical",
+                "rustshot 錄影已強制停止",
+                &format!("{}\nEOS 收尾未完成，檔案可能無法播放", output.display()),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    } else {
+        notify_recording_done(&output, size, has_audio);
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipeline_shape_per_encoder() {
+        let out = PathBuf::from("/tmp/out.mp4");
+        let args = pipeline_args(Encoder::X264, 7, 42, &out, &AudioPlan::silent());
+        assert_eq!(
+            args[0], "-e",
+            "EOS-on-shutdown is required for mp4 finalization"
+        );
+        assert_eq!(args[1], "mp4mux");
+        assert!(args.contains(&"name=mux".to_string()));
+        assert!(args.contains(&"pipewiresrc".to_string()));
+        assert!(!args.contains(&"pulsesrc".to_string()));
+        assert!(args.contains(&"fd=7".to_string()));
+        assert!(args.contains(&"path=42".to_string()));
+        assert!(args.contains(&"video/x-raw,framerate=60/1".to_string()));
+        assert!(args.contains(&"x264enc".to_string()));
+        assert!(args.contains(&"mp4mux".to_string()));
+        assert!(args.contains(&"fragment-duration=1000".to_string()));
+        assert!(args.contains(&"location=/tmp/out.mp4".to_string()));
+        assert_eq!(args.last().unwrap(), "mux.");
+
+        let args = pipeline_args(
+            Encoder::Vp9,
+            3,
+            9,
+            &PathBuf::from("/tmp/out.webm"),
+            &AudioPlan::silent(),
+        );
+        assert!(args.contains(&"vp9enc".to_string()));
+        assert!(args.contains(&"webmmux".to_string()));
+        assert_eq!(Encoder::Vp9.extension(), "webm");
+        assert_eq!(Encoder::VaapiH264.extension(), "mp4");
+        // VAAPI path must not run a CPU videoconvert before upload.
+        let vaapi = pipeline_args(Encoder::VaapiH264, 7, 42, &out, &AudioPlan::silent());
+        assert!(!vaapi.contains(&"videoconvert".to_string()));
+        assert!(vaapi.contains(&"vaapipostproc".to_string()));
+        assert!(args.contains(&"videoconvert".to_string()));
+    }
+
+    #[test]
+    fn audio_pipeline_variants() {
+        let out = PathBuf::from("/tmp/out.mp4");
+        let system = AudioPlan {
+            devices: vec!["alsa_output.pci.analog-stereo.monitor".to_string()],
+            encoder_element: "avenc_aac",
+            parser_element: "aacparse",
+        };
+        let args = pipeline_args(Encoder::X264, 7, 42, &out, &system);
+        assert!(args.contains(&"pulsesrc".to_string()));
+        assert!(args.contains(&"device=alsa_output.pci.analog-stereo.monitor".to_string()));
+        assert!(args.contains(&"avenc_aac".to_string()));
+        assert!(args.contains(&"aacparse".to_string()));
+        assert!(args.contains(&"audio/x-raw,rate=48000,channels=2".to_string()));
+        assert!(!args.contains(&"audiomixer".to_string()));
+        // Video and audio both link into the named muxer.
+        assert_eq!(args.iter().filter(|a| *a == "mux.").count(), 2);
+
+        let mic_only = AudioPlan {
+            devices: vec!["alsa_input.pci.analog-stereo".to_string()],
+            encoder_element: "avenc_aac",
+            parser_element: "aacparse",
+        };
+        let args = pipeline_args(Encoder::X264, 7, 42, &out, &mic_only);
+        assert!(args.contains(&"device=alsa_input.pci.analog-stereo".to_string()));
+        assert_eq!(args.iter().filter(|a| *a == "pulsesrc").count(), 1);
+
+        let both = AudioPlan {
+            devices: vec!["sink.monitor".to_string(), "mic".to_string()],
+            encoder_element: "opusenc",
+            parser_element: "opusparse",
+        };
+        let args = pipeline_args(Encoder::Vp9, 7, 42, &PathBuf::from("/tmp/out.webm"), &both);
+        assert_eq!(args.iter().filter(|a| *a == "pulsesrc").count(), 2);
+        assert!(args.contains(&"audiomixer".to_string()));
+        assert!(args.contains(&"name=amix".to_string()));
+        assert_eq!(args.iter().filter(|a| *a == "amix.").count(), 2);
+        assert!(args.contains(&"opusenc".to_string()));
+        assert!(args.contains(&"webmmux".to_string()));
+    }
+
+    #[test]
+    fn device_name_validation_blocks_injection() {
+        assert!(valid_device_name(
+            "alsa_output.pci-0000_00_1f.3.analog-stereo"
+        ));
+        assert!(valid_device_name("alsa_output.x.monitor"));
+        assert!(valid_device_name("bluez_output.AA_BB_CC"));
+        assert!(!valid_device_name(""));
+        assert!(!valid_device_name("sink ! filesink location=/tmp/x"));
+        assert!(!valid_device_name("sink.monitor ! queue"));
+        assert!(!valid_device_name("a=b"));
+        assert!(!valid_device_name("a b"));
+        assert!(!valid_device_name("a/b"));
+        assert!(!valid_device_name("a'b"));
+        assert!(!valid_device_name(&"a".repeat(257)));
+    }
+
+    #[test]
+    fn stop_escalation_schedule() {
+        assert_eq!(signal_due(0.0, 0), Some((libc::SIGINT, 1)));
+        assert_eq!(signal_due(2.9, 1), None);
+        assert_eq!(signal_due(3.0, 1), Some((libc::SIGTERM, 2)));
+        assert_eq!(signal_due(4.9, 2), None);
+        assert_eq!(signal_due(5.0, 2), Some((libc::SIGKILL, 3)));
+        assert_eq!(signal_due(60.0, 3), None);
+    }
+
+    #[test]
+    fn state_round_trip() {
+        let state = RecordState {
+            recorder_pid: 111,
+            gst_pid: 222,
+            output: PathBuf::from("/videos/螢幕錄影/rustshot-x.mp4"),
+            started_unix: 1735689600,
+        };
+        assert_eq!(parse_state(&format_state(&state)), Some(state));
+        assert_eq!(parse_state("garbage"), None);
+        assert_eq!(parse_state("gst_pid=1\n"), None);
+    }
+
+    #[test]
+    fn notify_args_carry_full_path_and_actions() {
+        let out = PathBuf::from("/videos/螢幕錄影/rustshot-x.mp4");
+        let args = notify_args(&out, 12_500_000, true, true);
+        assert!(args.iter().any(|a| a == "--action=open-folder=開啟資料夾"));
+        assert!(args.iter().any(|a| a == "--action=play=播放影片"));
+        let body = args.last().unwrap();
+        assert!(body.contains("/videos/螢幕錄影/rustshot-x.mp4"), "{body}");
+        assert!(body.contains("12.5 MB"), "{body}");
+        let plain = notify_args(&out, 1, false, false);
+        assert!(!plain.iter().any(|a| a.starts_with("--action")));
+        assert!(plain.last().unwrap().contains("rustshot-x.mp4"));
+        assert!(body.contains("含聲音"), "{body}");
+        assert!(plain.last().unwrap().contains("沒有聲音"));
+    }
+
+    #[test]
+    fn proc_stat_state_parsing() {
+        // Normal running / sleeping processes.
+        assert_eq!(
+            proc_stat_state("1234 (gst-launch-1.0) R 1000 1234 1234 0 -1 4194304"),
+            Some('R')
+        );
+        assert_eq!(
+            proc_stat_state("1234 (gst-launch-1.0) S 1000 1234 1234 0 -1 4194304"),
+            Some('S')
+        );
+        // Zombie: exited but unreaped. Must read as not alive, or
+        // the capsule/monitor deadlock returns (0.3.4 bug).
+        assert_eq!(
+            proc_stat_state("1234 (gst-launch-1.0) Z 1000 1234 1234 0 -1 4194304"),
+            Some('Z')
+        );
+        // comm containing spaces and parentheses: state follows
+        // the LAST ')', not the first.
+        assert_eq!(
+            proc_stat_state("42 (weird (proc) name) Z 1 42 42 0 -1 0"),
+            Some('Z')
+        );
+        assert_eq!(proc_stat_state("42 (a b c) R 1 42 42 0 -1 0"), Some('R'));
+        // Malformed content parses to None (kill fallback path).
+        assert_eq!(proc_stat_state(""), None);
+        assert_eq!(proc_stat_state("no parens here"), None);
+        assert_eq!(proc_stat_state("1234 (gst-launch-1.0)"), None);
+        assert_eq!(proc_stat_state("1234 (gst-launch-1.0)   "), None);
+    }
+
+    #[test]
+    fn pid_alive_self_and_missing() {
+        assert!(pid_alive(std::process::id()));
+        // A pid that cannot exist (above any pid_max).
+        assert!(!pid_alive(u32::MAX - 1));
+    }
+
+    #[test]
+    fn request_path_prediction() {
+        assert_eq!(
+            request_path(":1.234", "tok"),
+            "/org/freedesktop/portal/desktop/request/1_234/tok"
+        );
+    }
+}

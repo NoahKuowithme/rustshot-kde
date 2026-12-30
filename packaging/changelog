@@ -1,0 +1,142 @@
+rustshot (0.3.8) unstable; urgency=medium
+
+  * Background recording no longer interrupts fullscreen games:
+    portal persist_mode + restore_token skips the source picker
+    (and its focus steal) after the first recording; the control
+    capsule starts hidden and inactive instead of mapping on top
+    of the game; VAAPI path drops the full-resolution CPU
+    videoconvert before upload; x264 fallback uses ultrafast;
+    gst-launch runs at nice +10 so encoding yields to the game.
+
+rustshot (0.3.7) unstable; urgency=medium
+
+  * Copy freeze fix (real root cause): wl-copy stderr is no longer
+    piped. The forked selection holder inherited the stderr pipe,
+    so the drain thread never saw EOF and joining it blocked the
+    overlay indefinitely; by the time it returned, the clipboard
+    no longer held the screenshot. stderr goes to /dev/null, the
+    child is setsid-detached so our exit or a terminal SIGHUP
+    cannot take the selection holder down, and the 5s bounded wait
+    kills only the spawned parent, never an already-forked daemon.
+    Applies to image copy and text copy (OCR, copy path) alike.
+
+rustshot (0.3.6) unstable; urgency=medium
+
+  * Recording audio: system sound (default sink monitor, on by
+    default) and microphone (off by default) via pulsesrc, mixed
+    with audiomixer when both are on; AAC into MP4 (avenc_aac
+    preferred), Opus into WebM. Options-panel toggles persist to
+    config.toml; CLI --no-audio/--mic override. Missing audio
+    components (pactl/pulsesrc/encoder) degrade to silent video
+    with the reason shown, never fail the recording. Device names
+    are validated before entering the pipeline (injection guard).
+    Audio packages are Recommends (gstreamer1.0-pulseaudio,
+    pulseaudio-utils, gstreamer1.0-libav): apt pulls them by
+    default, but recording must keep working without them.
+  * Copy-path hardening (0.3.5 copy crash report): wl-copy stdin
+    is explicitly closed after writing and stderr is drained on a
+    thread (undrained stderr + large PNG could deadlock the copy
+    path and look like a crash), the wait is bounded at 5s, the
+    only expect() on the path is gone, export crop/rasterize/PNG
+    runs behind catch_unwind so a panic becomes an in-overlay
+    error instead of exiting, annotation offset uses the clamped
+    crop origin, and out-of-bounds pixel reads no longer panic.
+  * Capsule auto-hides 1s after recording starts (default) so it
+    is not recorded; stop from the tray icon, bring the capsule
+    back from the tray right-click menu, hide it again with its
+    hide button. Options toggle keeps it visible. Note the tray
+    icon itself is part of the panel and still appears in
+    full-screen recordings.
+
+ -- rustshot contributors  Wed, 30 Dec 2026 00:00:00 +0800
+
+rustshot (0.3.5) unstable; urgency=medium
+
+  * Recording stop deadlock fix: pid_alive now reads /proc/<pid>/stat
+    and treats zombie (state Z) as exited. In 0.3.4 gst-launch exited
+    on SIGINT but stayed a zombie child of the recorder, kill(pid, 0)
+    kept reporting it alive, the capsule never closed, and the stop
+    monitor escalated SIGTERM/SIGKILL against a corpse, stuck at
+    "forced stopping". All liveness checks (capsule, stop monitor,
+    record --stop, duplicate-recording guard) share the fix; the
+    recorder reaps the zombie once the capsule closes.
+
+ -- rustshot contributors  Wed, 30 Dec 2026 00:00:00 +0800
+
+rustshot (0.3.4) unstable; urgency=medium
+
+  * Recording stop fix: gst-launch now runs with -e
+    (--eos-on-shutdown) so SIGINT forces EOS and mp4mux finalizes
+    the moov atom; without it recordings were unreadable. The
+    capsule drag area no longer covers the stop button (it was
+    registered after the button and swallowed its clicks). Stop
+    escalates SIGINT -> SIGTERM (3s) -> SIGKILL (5s) from capsule,
+    tray, window close, and record --stop; forced stops notify
+    honestly that the file may be damaged. Recording start now
+    confirms the output file was created.
+  * System tray icon while recording (StatusNotifierItem via the
+    existing zbus dependency, no new crates): media-record icon,
+    tooltip with elapsed time and full save path, left click
+    stops, right-click menu stops or opens the save folder. The
+    icon disappears when recording ends. Capsule remains.
+
+ -- rustshot contributors  Wed, 30 Dec 2026 00:00:00 +0800
+
+rustshot (0.3.3) unstable; urgency=medium
+
+  * Post-save preview card inside the overlay (no separate window, no
+    system notification): after save/save-as/export-save, a bottom-right
+    card shows the thumbnail, file name, full save path, and size, with
+    change-location (moves the file, never overwrites), open-folder, and
+    copy-path actions. Clicking elsewhere, Esc, the card's X, or the 8s
+    countdown (paused on hover) closes and exits. Copy still exits
+    immediately; recording notification unchanged.
+
+ -- rustshot contributors  Wed, 30 Dec 2026 00:00:00 +0800
+
+rustshot (0.3.2) unstable; urgency=medium
+
+  * Global shortcut registration: the desktop entry declares
+    X-KDE-Shortcuts (Print region, Shift+Print full screen,
+    Meta+Shift+R recording) and the deb/install.sh register it via a
+    share/kglobalaccel symlink, so rustshot appears in System
+    Settings -> Shortcuts like Spectacle does. check diagnoses both
+    the declaration and the registration link.
+
+ -- rustshot contributors  Wed, 30 Dec 2026 00:00:00 +0800
+
+rustshot (0.3.1) unstable; urgency=medium
+
+  * KDE Plasma app integration: own original icon (hicolor scalable),
+    full desktop entry (GenericName/Keywords/Categories/StartupWMClass,
+    right-click Desktop Actions for region/full screenshot, recording,
+    and update check), AppStream metainfo for Discover, and window
+    app_id so the task manager groups and pins it correctly.
+  * Recording control window redesigned as a small draggable
+    translucent capsule (dot, timer, stop, full save path); the
+    finished notification shows the full path with open-folder/play
+    actions, verifies the file landed on disk, and reports failures
+    instead of pretending success.
+  * check now searches all XDG data directories for the authorization
+    desktop file, so the deb install in /usr/share/applications is
+    recognized instead of warning about a missing ~/.local entry.
+
+ -- rustshot contributors  Wed, 30 Dec 2026 00:00:00 +0800
+
+rustshot (0.3.0) unstable; urgency=medium
+
+  * Screen recording: portal ScreenCast source picker (monitor/window),
+    PipeWire + GStreamer encoding (vaapih264enc/x264enc/openh264enc to
+    MP4, vp9enc/vp8enc to WebM), floating control window, video only.
+  * Debian package: /usr/bin/rustshot with the KWin ScreenShot2
+    authorization desktop entry in /usr/share/applications.
+  * Self-update client for GitHub Releases (rustshot update [--check],
+    SHA256-verified .deb install via pkexec apt-get).
+
+ -- rustshot contributors  Wed, 30 Dec 2026 00:00:00 +0800
+
+rustshot (0.2.1) unstable; urgency=medium
+
+  * Default save folder follows XDG Pictures screenshots subfolder.
+
+ -- rustshot contributors  Wed, 30 Dec 2026 00:00:00 +0800
