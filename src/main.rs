@@ -36,6 +36,9 @@ USAGE:
                                 control capsule visible (default:
                                 auto-hides after 1s, tray icon stops)
     rustshot record --stop      Stop the recording in progress
+                                (also: PrintScreen / `rustshot gui`
+                                or `rustshot record` again while
+                                recording stops it, no overlay)
     rustshot update --check     Check GitHub Releases for a newer version
     rustshot update             Download, verify SHA256, install the .deb
     rustshot check              Diagnose capture/recording/update setup
@@ -72,6 +75,21 @@ pub fn default_save_path() -> PathBuf {
 }
 
 fn cmd_gui() -> ExitCode {
+    // PrintScreen is bound to `rustshot gui`: while recording it
+    // stops the recording instead of opening the screenshot
+    // overlay on top of the game.
+    if record::recording_active() {
+        return match record::stop_recording() {
+            Ok(msg) => {
+                println!("{msg}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("rustshot: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match capture::capture_active_screen(capture::CaptureOptions::default()) {
         Ok(frame) => match overlay::run_overlay(frame.image) {
             Ok(()) => ExitCode::SUCCESS,
@@ -300,6 +318,7 @@ fn cmd_record(args: &[String]) -> ExitCode {
     let mut show_capsule = cfg.show_capsule();
     let mut fps = cfg.record_fps();
     let bitrate_kbps = cfg.record_bitrate_kbps();
+    let quality: &'static str = match cfg.record_quality() { "low" => "low", "balanced" => "balanced", "ultra" => "ultra", _ => "high" };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -350,6 +369,13 @@ fn cmd_record(args: &[String]) -> ExitCode {
         }
         i += 1;
     }
+    // Toggle: `rustshot record` while already recording stops it.
+    if record::recording_active() {
+        return match record::stop_recording() {
+            Ok(msg) => { println!("{msg}"); ExitCode::SUCCESS }
+            Err(e) => { eprintln!("rustshot: {e}"); ExitCode::FAILURE }
+        };
+    }
     match record::run_record(record::RecordOptions {
         types,
         system_audio,
@@ -357,6 +383,7 @@ fn cmd_record(args: &[String]) -> ExitCode {
         show_capsule,
         fps,
         bitrate_kbps,
+        quality,
     }) {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {

@@ -1,3 +1,19 @@
+rustshot (0.3.10) unstable; urgency=medium
+
+  * PrintScreen stops recording: while recording, `rustshot gui`
+    (the Print key binding) and `rustshot record` again stop the
+    recording (EOS finalize + report) instead of opening the
+    screenshot overlay over the game.
+  * Recording quality: new record_quality preset (low 6000 /
+    balanced 12000 / high 20000 default / ultra 35000 kbps;
+    record_bitrate_kbps still overrides). The old flat 6000 kbps
+    looked poor at 1440p. VAAPI now VBR + NV12 at native
+    resolution (no scaling), 2-second GOP for all encoders,
+    x264 preset by quality (ultrafast low .. faster ultra,
+    veryfast at high).
+
+ -- rustshot contributors
+
 rustshot (0.3.9) unstable; urgency=medium
 
   * Recording supervisor: unexpected gst exit auto-restarts degraded

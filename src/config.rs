@@ -9,7 +9,12 @@
 //! record_system_audio = true   # record default-sink monitor (default on)
 //! record_microphone = false    # record default source (default off)
 //! record_fps = 30              # recording fps cap (default 30, gaming-friendly)
-//! record_bitrate_kbps = 6000   # video bitrate (default 6000)
+//! record_quality = "high"      # low|balanced|high|ultra (default high:
+//!                              # 20000 kbps; low 6000, balanced 12000,
+//!                              # ultra 35000; hardware encode barely
+//!                              # notices, software stays conservative
+//!                              # via a faster x264 preset at low)
+//! record_bitrate_kbps = 20000  # explicit override of record_quality
 //! record_show_capsule = false  # keep control capsule visible (default off:
 //!                              # it auto-hides so it is not recorded)
 //! ```
@@ -28,6 +33,7 @@ pub struct Config {
     pub record_show_capsule: Option<bool>,
     pub record_fps: Option<u32>,
     pub record_bitrate_kbps: Option<u32>,
+    pub record_quality: Option<String>,
 }
 
 impl Config {
@@ -48,8 +54,26 @@ impl Config {
     pub fn record_fps(&self) -> u32 {
         self.record_fps.filter(|f| (10..=120).contains(f)).unwrap_or(30)
     }
+    /// Quality preset name, default "high". The old flat 6000 kbps
+    /// default looked poor at 1440p game capture; hardware (VAAPI)
+    /// encoding at 20000 kbps costs the game almost nothing extra,
+    /// and software x264 gets a faster preset at lower presets.
+    pub fn record_quality(&self) -> &str {
+        match self.record_quality.as_deref() {
+            Some(q @ ("low" | "balanced" | "high" | "ultra")) => q,
+            _ => "high",
+        }
+    }
     pub fn record_bitrate_kbps(&self) -> u32 {
-        self.record_bitrate_kbps.filter(|b| (1000..=40000).contains(b)).unwrap_or(6000)
+        if let Some(b) = self.record_bitrate_kbps.filter(|b| (1000..=60000).contains(b)) {
+            return b;
+        }
+        match self.record_quality() {
+            "low" => 6000,
+            "balanced" => 12000,
+            "ultra" => 35000,
+            _ => 20000,
+        }
     }
 }
 
@@ -104,6 +128,7 @@ pub fn parse_config(content: &str) -> Config {
             "record_show_capsule" => cfg.record_show_capsule = parse_bool(value),
             "record_fps" => cfg.record_fps = value.parse().ok(),
             "record_bitrate_kbps" => cfg.record_bitrate_kbps = value.parse().ok(),
+            "record_quality" => cfg.record_quality = Some(value.to_string()),
             _ => {}
         }
     }
@@ -186,6 +211,21 @@ mod tests {
         let cfg = parse_config("record_system_audio = maybe\nrecord_microphone = 'true'\n");
         assert!(cfg.system_audio());
         assert!(cfg.microphone());
+    }
+
+    #[test]
+    fn record_quality_presets_and_override() {
+        let cfg = parse_config("");
+        assert_eq!(cfg.record_quality(), "high");
+        assert_eq!(cfg.record_bitrate_kbps(), 20000);
+        assert_eq!(parse_config("record_quality = \"low\"").record_bitrate_kbps(), 6000);
+        assert_eq!(parse_config("record_quality = ultra").record_bitrate_kbps(), 35000);
+        assert_eq!(parse_config("record_quality = bogus").record_bitrate_kbps(), 20000);
+        // Explicit bitrate wins over the preset.
+        assert_eq!(
+            parse_config("record_quality = low\nrecord_bitrate_kbps = 9000").record_bitrate_kbps(),
+            9000
+        );
     }
 
     #[test]

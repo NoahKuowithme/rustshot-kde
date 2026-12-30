@@ -83,32 +83,32 @@ impl Encoder {
     }
     /// Video encoder segment (ends at the parser; the caller links
     /// it into the named muxer so an audio branch can join too).
-    fn video_segment(self, bitrate_kbps: u32) -> Vec<String> {
+    fn video_segment(self, bitrate_kbps: u32, fps: u32, quality: &str) -> Vec<String> {
         let parts: &[&str] = match self {
             Encoder::VaapiH264 => &[
                 "vaapipostproc",
                 "format=nv12",
                 "!",
                 "vaapih264enc",
-                "rate-control=cbr",
+                "rate-control=vbr",
                 "bitrate={bitrate_kbps}",
-                "keyframe-period=120",
+                "keyframe-period={gop}",
                 "!",
                 "h264parse",
             ],
             Encoder::X264 => &[
                 "x264enc",
                 "tune=zerolatency",
-                "speed-preset=ultrafast",
+                "speed-preset={x264_preset}",
                 "bitrate={bitrate_kbps}",
-                "key-int-max=120",
+                "key-int-max={gop}",
                 "!",
                 "h264parse",
             ],
             Encoder::OpenH264 => &[
                 "openh264enc",
                 "bitrate={bitrate_bps}",
-                "gop-size=120",
+                "gop-size={gop}",
                 "!",
                 "h264parse",
             ],
@@ -117,20 +117,37 @@ impl Encoder {
                 "deadline=1",
                 "cpu-used=5",
                 "target-bitrate={bitrate_bps}",
-                "keyframe-max-dist=120",
+                "keyframe-max-dist={gop}",
             ],
             Encoder::Vp8 => &[
                 "vp8enc",
                 "deadline=1",
                 "cpu-used=5",
                 "target-bitrate={bitrate_bps}",
-                "keyframe-max-dist=120",
+                "keyframe-max-dist={gop}",
             ],
         };
         let bitrate_bps = bitrate_kbps.saturating_mul(1000);
+        // 2-second GOP: better quality distribution and seeking
+        // than the old fixed 120 frames (4 s at 30 fps).
+        let gop = (fps.saturating_mul(2)).max(1);
+        // Software x264: slower preset = better quality per bit,
+        // more CPU. low stays ultrafast (gaming fallback), high
+        // veryfast is still cheap next to the game itself.
+        let x264_preset = match quality {
+            "low" => "ultrafast",
+            "balanced" => "superfast",
+            "ultra" => "faster",
+            _ => "veryfast",
+        };
         parts
             .iter()
-            .map(|s| s.replace("{bitrate_kbps}", &bitrate_kbps.to_string()).replace("{bitrate_bps}", &bitrate_bps.to_string()))
+            .map(|s| {
+                s.replace("{bitrate_kbps}", &bitrate_kbps.to_string())
+                    .replace("{bitrate_bps}", &bitrate_bps.to_string())
+                    .replace("{gop}", &gop.to_string())
+                    .replace("{x264_preset}", x264_preset)
+            })
             .collect()
     }
     /// Named muxer segment, defined first in the pipeline so the
@@ -221,6 +238,7 @@ pub fn pipeline_args(
     audio: &AudioPlan,
     fps: u32,
     bitrate_kbps: u32,
+    quality: &str,
 ) -> Vec<String> {
     // -e/--eos-on-shutdown is REQUIRED: without it SIGINT stops the
     // pipeline without EOS and mp4mux never writes the moov atom,
@@ -278,7 +296,7 @@ pub fn pipeline_args(
     if encoder != Encoder::VaapiH264 {
         args.extend(["videoconvert".into(), "!".into(), "queue".into(), "!".into()]);
     }
-    args.extend(encoder.video_segment(bitrate_kbps));
+    args.extend(encoder.video_segment(bitrate_kbps, fps, quality));
     args.extend(["!".into(), "queue".into(), "max-size-buffers=0".into(), "max-size-bytes=0".into(), "max-size-time=0".into(), "!".into(), "mux.".into()]);
     match audio.devices.len() {
         0 => {}
@@ -765,6 +783,19 @@ fn spawn_stop_monitor(
             std::thread::sleep(Duration::from_millis(100));
         }
     });
+}
+
+/// True when a recording is actually in progress (state file
+/// present and its gst process alive). PrintScreen (bound to
+/// `rustshot gui`) uses this to stop instead of screenshotting.
+pub fn recording_active() -> bool {
+    let Ok(content) = std::fs::read_to_string(state_path()) else {
+        return false;
+    };
+    match parse_state(&content) {
+        Some(state) => pid_alive(state.gst_pid),
+        None => false,
+    }
 }
 
 /// Stop a recording started elsewhere: SIGINT the gst-launch process so
@@ -1344,6 +1375,8 @@ pub struct RecordOptions {
     pub show_capsule: bool,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    /// Quality preset name (low|balanced|high|ultra).
+    pub quality: &'static str,
 }
 
 /// Record one portal-selected source until stopped (capsule button,
@@ -1362,6 +1395,7 @@ fn spawn_gst(
     part: u32,
     fps: u32,
     bitrate_kbps: u32,
+    quality: &str,
 ) -> Result<std::process::Child, String> {
     use std::io::Write;
     let mut log = std::fs::OpenOptions::new()
@@ -1371,14 +1405,14 @@ fn spawn_gst(
         .map_err(|e| format!("無法開啟錄影 log {}：{e}", log_path.display()))?;
     let _ = writeln!(
         log,
-        "=== rustshot record part={part} encoder={} fps={fps} bitrate_kbps={bitrate_kbps} audio={:?} output={} unix={} ===",
+        "=== rustshot record part={part} encoder={} fps={fps} bitrate_kbps={bitrate_kbps} quality={quality} audio={:?} output={} unix={} ===",
         encoder.element(),
         audio.devices,
         output.display(),
         crate::update::now_unix()
     );
     let log_err = log.try_clone().map_err(|e| e.to_string())?;
-    let args = pipeline_args(encoder, fd, node_id, output, audio, fps, bitrate_kbps);
+    let args = pipeline_args(encoder, fd, node_id, output, audio, fps, bitrate_kbps, quality);
     let mut cmd = std::process::Command::new("gst-launch-1.0");
     // Encoding must yield to the game: nice +10 in the child.
     unsafe {
@@ -1454,7 +1488,7 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
         .iter()
         .all(|e| gst_element_available(e));
     let plans = restart_plans(encoder, &audio_plan, x264_available);
-    let child = spawn_gst(encoder, raw_fd, session.node_id, &output, &audio_plan, &log_path, 1, opts.fps, opts.bitrate_kbps)?;
+    let child = spawn_gst(encoder, raw_fd, session.node_id, &output, &audio_plan, &log_path, 1, opts.fps, opts.bitrate_kbps, opts.quality)?;
     let gst_pid = child.id();
     let stop = std::sync::Arc::new(StopControl::new());
     let current_pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(gst_pid));
@@ -1476,6 +1510,7 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
         let node_id = session.node_id;
         let fps = opts.fps;
         let bitrate_kbps = opts.bitrate_kbps;
+        let quality = opts.quality;
         std::thread::spawn(move || {
             let mut child = child;
             let mut part = 1u32;
@@ -1508,7 +1543,7 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
                 if stop.requested() {
                     break code;
                 }
-                match spawn_gst(*enc, raw_fd, node_id, &seg, audio, &log_path, part, fps, bitrate_kbps) {
+                match spawn_gst(*enc, raw_fd, node_id, &seg, audio, &log_path, part, fps, bitrate_kbps, quality) {
                     Ok(next) => {
                         current_pid.store(next.id(), std::sync::atomic::Ordering::SeqCst);
                         if let Ok(mut list) = outputs.lock() {
@@ -1745,7 +1780,7 @@ mod tests {
     #[test]
     fn pipeline_shape_per_encoder() {
         let out = PathBuf::from("/tmp/out.mp4");
-        let args = pipeline_args(Encoder::X264, 7, 42, &out, &AudioPlan::silent(), 30, 6000);
+        let args = pipeline_args(Encoder::X264, 7, 42, &out, &AudioPlan::silent(), 30, 6000, "high");
         assert_eq!(
             args[0], "-e",
             "EOS-on-shutdown is required for mp4 finalization"
@@ -1771,15 +1806,22 @@ mod tests {
             &AudioPlan::silent(),
             30,
             6000,
+            "high",
         );
         assert!(args.contains(&"vp9enc".to_string()));
         assert!(args.contains(&"webmmux".to_string()));
         assert_eq!(Encoder::Vp9.extension(), "webm");
         assert_eq!(Encoder::VaapiH264.extension(), "mp4");
         // VAAPI path must not run a CPU videoconvert before upload.
-        let vaapi = pipeline_args(Encoder::VaapiH264, 7, 42, &out, &AudioPlan::silent(), 30, 6000);
+        let vaapi = pipeline_args(Encoder::VaapiH264, 7, 42, &out, &AudioPlan::silent(), 30, 6000, "high");
         assert!(!vaapi.contains(&"videoconvert".to_string()));
         assert!(vaapi.contains(&"vaapipostproc".to_string()));
+        assert!(vaapi.contains(&"rate-control=vbr".to_string()));
+        assert!(vaapi.contains(&"keyframe-period=60".to_string()), "2s GOP at 30fps");
+        assert!(vaapi.contains(&"format=nv12".to_string()));
+        let x264 = pipeline_args(Encoder::X264, 7, 42, &out, &AudioPlan::silent(), 30, 20000, "high");
+        assert!(x264.contains(&"speed-preset=veryfast".to_string()), "high quality x264 preset");
+        assert!(x264.contains(&"bitrate=20000".to_string()));
         assert!(args.contains(&"videoconvert".to_string()));
     }
 
@@ -1791,7 +1833,7 @@ mod tests {
             encoder_element: "avenc_aac",
             parser_element: "aacparse",
         };
-        let args = pipeline_args(Encoder::X264, 7, 42, &out, &system, 30, 6000);
+        let args = pipeline_args(Encoder::X264, 7, 42, &out, &system, 30, 6000, "high");
         assert!(args.contains(&"pulsesrc".to_string()));
         assert!(args.contains(&"device=alsa_output.pci.analog-stereo.monitor".to_string()));
         assert!(args.contains(&"avenc_aac".to_string()));
@@ -1806,7 +1848,7 @@ mod tests {
             encoder_element: "avenc_aac",
             parser_element: "aacparse",
         };
-        let args = pipeline_args(Encoder::X264, 7, 42, &out, &mic_only, 30, 6000);
+        let args = pipeline_args(Encoder::X264, 7, 42, &out, &mic_only, 30, 6000, "high");
         assert!(args.contains(&"device=alsa_input.pci.analog-stereo".to_string()));
         assert_eq!(args.iter().filter(|a| *a == "pulsesrc").count(), 1);
 
@@ -1815,7 +1857,7 @@ mod tests {
             encoder_element: "opusenc",
             parser_element: "opusparse",
         };
-        let args = pipeline_args(Encoder::Vp9, 7, 42, &PathBuf::from("/tmp/out.webm"), &both, 30, 6000);
+        let args = pipeline_args(Encoder::Vp9, 7, 42, &PathBuf::from("/tmp/out.webm"), &both, 30, 6000, "high");
         assert_eq!(args.iter().filter(|a| *a == "pulsesrc").count(), 2);
         assert!(args.contains(&"audiomixer".to_string()));
         assert!(args.contains(&"name=amix".to_string()));
