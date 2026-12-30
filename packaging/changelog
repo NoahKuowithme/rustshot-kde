@@ -1,3 +1,15 @@
+rustshot (0.3.9) unstable; urgency=medium
+
+  * Recording supervisor: unexpected gst exit auto-restarts degraded
+    (silent, then software x264) into a new segment instead of ending.
+  * Persistent recording log under ~/.local/state/rustshot/logs with
+    encoder/fps/bitrate header and GST_DEBUG output.
+  * Gaming load: default 30 fps (record_fps / --fps), always-copy=false,
+    filesink sync=false, idle IO class, audio provide-clock=false,
+    pipewire keepalive/resend-last.
+
+ -- rustshot contributors
+
 rustshot (0.3.8) unstable; urgency=medium
 
   * Background recording no longer interrupts fullscreen games:

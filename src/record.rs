@@ -83,14 +83,15 @@ impl Encoder {
     }
     /// Video encoder segment (ends at the parser; the caller links
     /// it into the named muxer so an audio branch can join too).
-    fn video_segment(self) -> Vec<String> {
+    fn video_segment(self, bitrate_kbps: u32) -> Vec<String> {
         let parts: &[&str] = match self {
             Encoder::VaapiH264 => &[
                 "vaapipostproc",
+                "format=nv12",
                 "!",
                 "vaapih264enc",
                 "rate-control=cbr",
-                "bitrate=8000",
+                "bitrate={bitrate_kbps}",
                 "keyframe-period=120",
                 "!",
                 "h264parse",
@@ -99,14 +100,14 @@ impl Encoder {
                 "x264enc",
                 "tune=zerolatency",
                 "speed-preset=ultrafast",
-                "bitrate=8000",
+                "bitrate={bitrate_kbps}",
                 "key-int-max=120",
                 "!",
                 "h264parse",
             ],
             Encoder::OpenH264 => &[
                 "openh264enc",
-                "bitrate=8000000",
+                "bitrate={bitrate_bps}",
                 "gop-size=120",
                 "!",
                 "h264parse",
@@ -115,18 +116,22 @@ impl Encoder {
                 "vp9enc",
                 "deadline=1",
                 "cpu-used=5",
-                "target-bitrate=8000000",
+                "target-bitrate={bitrate_bps}",
                 "keyframe-max-dist=120",
             ],
             Encoder::Vp8 => &[
                 "vp8enc",
                 "deadline=1",
                 "cpu-used=5",
-                "target-bitrate=8000000",
+                "target-bitrate={bitrate_bps}",
                 "keyframe-max-dist=120",
             ],
         };
-        parts.iter().map(|s| s.to_string()).collect()
+        let bitrate_bps = bitrate_kbps.saturating_mul(1000);
+        parts
+            .iter()
+            .map(|s| s.replace("{bitrate_kbps}", &bitrate_kbps.to_string()).replace("{bitrate_bps}", &bitrate_bps.to_string()))
+            .collect()
     }
     /// Named muxer segment, defined first in the pipeline so the
     /// video (and optional audio) branches can link into `mux.`.
@@ -185,8 +190,13 @@ fn audio_source_chain(device: &str) -> Vec<String> {
         "pulsesrc".into(),
         format!("device={device}"),
         "do-timestamp=true".into(),
+        // Audio must never provide the pipeline clock: a suspended
+        // monitor/mic clock stalls the muxer and kills video too.
+        "provide-clock=false".into(),
         "!".into(),
         "queue".into(),
+        "leaky=downstream".into(),
+        "max-size-time=2000000000".into(),
         "!".into(),
         "audioconvert".into(),
         "!".into(),
@@ -209,6 +219,8 @@ pub fn pipeline_args(
     node_id: u32,
     output: &std::path::Path,
     audio: &AudioPlan,
+    fps: u32,
+    bitrate_kbps: u32,
 ) -> Vec<String> {
     // -e/--eos-on-shutdown is REQUIRED: without it SIGINT stops the
     // pipeline without EOS and mp4mux never writes the moov atom,
@@ -218,11 +230,13 @@ pub fn pipeline_args(
     args.push("!".into());
     args.push("filesink".into());
     args.push(format!("location={}", output.display()));
+    args.push("sync=false".into());
     if audio.devices.len() > 1 {
         // Mixer chain defined before the sources that link into it.
         args.extend([
             "audiomixer".into(),
             "name=amix".into(),
+            "latency=200000000".into(),
             "!".into(),
             "queue".into(),
             "!".into(),
@@ -241,11 +255,16 @@ pub fn pipeline_args(
         format!("fd={fd}"),
         format!("path={node_id}"),
         "do-timestamp=true".into(),
+        // Static/fullscreen game frames: keepalive + resend-last
+        // stops the stream looking dead to downstream elements.
+        "keepalive-time=1000".into(),
+        "resend-last=true".into(),
+        "always-copy=false".into(),
         "!".into(),
         "videorate".into(),
         "drop-only=true".into(),
         "!".into(),
-        "video/x-raw,framerate=60/1".into(),
+        format!("video/x-raw,framerate={fps}/1"),
         "!".into(),
         "queue".into(),
         "leaky=downstream".into(),
@@ -259,8 +278,8 @@ pub fn pipeline_args(
     if encoder != Encoder::VaapiH264 {
         args.extend(["videoconvert".into(), "!".into(), "queue".into(), "!".into()]);
     }
-    args.extend(encoder.video_segment());
-    args.extend(["!".into(), "queue".into(), "!".into(), "mux.".into()]);
+    args.extend(encoder.video_segment(bitrate_kbps));
+    args.extend(["!".into(), "queue".into(), "max-size-buffers=0".into(), "max-size-bytes=0".into(), "max-size-time=0".into(), "!".into(), "mux.".into()]);
     match audio.devices.len() {
         0 => {}
         1 => {
@@ -525,6 +544,50 @@ pub fn state_path() -> PathBuf {
     runtime_dir().join("rustshot-record.state")
 }
 
+/// Persistent recording log directory: ~/.local/state/rustshot/logs
+/// (XDG_STATE_HOME aware). The old runtime-dir log vanished on
+/// reboot and was overwritten every recording, so an 11 s cutoff
+/// left nothing to diagnose from.
+pub fn record_log_dir() -> PathBuf {
+    if let Some(state) = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        return state.join("rustshot").join("logs");
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        return home.join(".local").join("state").join("rustshot").join("logs");
+    }
+    runtime_dir().join("rustshot-logs")
+}
+
+pub fn record_log_path(started_unix: u64) -> PathBuf {
+    record_log_dir().join(format!("record-{started_unix}.log"))
+}
+
+/// Segment output name for supervisor restarts: part 1 is the
+/// original file, later parts get -part2, -part3, ...
+pub fn segment_output(base: &Path, part: u32) -> PathBuf {
+    if part <= 1 {
+        return base.to_path_buf();
+    }
+    let stem = base.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = base.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    base.with_file_name(format!("{stem}-part{part}.{ext}"))
+}
+
+/// Degradation ladder for supervisor restarts after an unexpected
+/// gst exit: full plan, then silent (audio branch is the prime
+/// suspect for killing the whole pipeline), then software x264
+/// silent (VAAPI renegotiation is the next suspect).
+pub fn restart_plans(encoder: Encoder, audio: &AudioPlan, x264_available: bool) -> Vec<(Encoder, AudioPlan)> {
+    let mut plans = vec![(encoder, audio.clone())];
+    if audio.has_audio() {
+        plans.push((encoder, AudioPlan::silent()));
+    }
+    if encoder == Encoder::VaapiH264 && x264_available {
+        plans.push((Encoder::X264, AudioPlan::silent()));
+    }
+    plans
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordState {
     pub recorder_pid: u32,
@@ -677,13 +740,18 @@ pub fn signal_due(elapsed_secs: f64, sent: u8) -> Option<(i32, u8)> {
 
 /// Monitor thread: once stop is requested, escalate signals until
 /// gst exits. Guarantees the recorder never waits forever.
-fn spawn_stop_monitor(gst_pid: u32, stop: std::sync::Arc<StopControl>) {
+fn spawn_stop_monitor(
+    current_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: std::sync::Arc<StopControl>,
+) {
     std::thread::spawn(move || {
         let mut stop_started: Option<Instant> = None;
         loop {
-            if !pid_alive(gst_pid) {
+            if !active.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
+            let gst_pid = current_pid.load(std::sync::atomic::Ordering::SeqCst);
             if stop.requested() {
                 let started = *stop_started.get_or_insert_with(Instant::now);
                 if let Some((sig, sent)) = signal_due(started.elapsed().as_secs_f64(), stop.stage())
@@ -998,7 +1066,7 @@ impl PortalSession {
 // ---------------------------------------------------------------------------
 
 struct ControlApp {
-    gst_pid: u32,
+    active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     output: PathBuf,
     started: Instant,
     stopping: bool,
@@ -1018,7 +1086,7 @@ struct ControlApp {
 impl eframe::App for ControlApp {
     fn update(&mut self, ctx: &eframe::egui::Context, _frame: &mut eframe::Frame) {
         use eframe::egui;
-        if !pid_alive(self.gst_pid) {
+        if !self.active.load(std::sync::atomic::Ordering::SeqCst) {
             self.gst_exited = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
@@ -1274,10 +1342,62 @@ pub struct RecordOptions {
     /// Default off: it auto-hides after 1s so it is not recorded;
     /// the tray icon remains for stopping.
     pub show_capsule: bool,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
 }
 
 /// Record one portal-selected source until stopped (capsule button,
 /// tray icon, window close, or `rustshot record --stop`).
+
+/// Spawn one gst-launch attempt, appending to the persistent log
+/// with a header naming the encoder actually chosen (VAAPI vs
+/// software fallback is the first perf question) and audio plan.
+fn spawn_gst(
+    encoder: Encoder,
+    fd: i32,
+    node_id: u32,
+    output: &Path,
+    audio: &AudioPlan,
+    log_path: &Path,
+    part: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+) -> Result<std::process::Child, String> {
+    use std::io::Write;
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .map_err(|e| format!("無法開啟錄影 log {}：{e}", log_path.display()))?;
+    let _ = writeln!(
+        log,
+        "=== rustshot record part={part} encoder={} fps={fps} bitrate_kbps={bitrate_kbps} audio={:?} output={} unix={} ===",
+        encoder.element(),
+        audio.devices,
+        output.display(),
+        crate::update::now_unix()
+    );
+    let log_err = log.try_clone().map_err(|e| e.to_string())?;
+    let args = pipeline_args(encoder, fd, node_id, output, audio, fps, bitrate_kbps);
+    let mut cmd = std::process::Command::new("gst-launch-1.0");
+    // Encoding must yield to the game: nice +10 in the child.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            // Idle IO class: recording writes yield to game loads.
+            libc::syscall(libc::SYS_ioprio_set, 1i64, 0i64, (3i64 << 13) | 7);
+            Ok(())
+        });
+    }
+    cmd.args(&args)
+        .env("GST_DEBUG", "pipewiresrc:4,pulsesrc:4,vaapi*:3,mp4mux:3,default:2")
+        .stdout(log)
+        .stderr(log_err)
+        .spawn()
+        .map_err(|e| format!("啟動 gst-launch-1.0 失敗：{e}"))
+}
+
 pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
     let types = opts.types;
     let availability = detect_availability();
@@ -1324,65 +1444,125 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
         }
     }
 
-    let log_path = runtime_dir().join("rustshot-record.log");
-    let log = std::fs::File::create(&log_path).map_err(|e| format!("無法建立錄影 log：{e}"))?;
-    let log_err = log.try_clone().map_err(|e| e.to_string())?;
-    let args = pipeline_args(encoder, raw_fd, session.node_id, &output, &audio_plan);
-    let mut gst_cmd = std::process::Command::new("gst-launch-1.0");
-    // Encoding must yield to the game: lower scheduling priority
-    // in the child before exec (nice +10, best effort).
-    unsafe {
-        use std::os::unix::process::CommandExt;
-        gst_cmd.pre_exec(|| {
-            libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-            Ok(())
-        });
-    }
-    let mut child = gst_cmd
-        .args(&args)
-        .stdout(log)
-        .stderr(log_err)
-        .spawn()
-        .map_err(|e| format!("啟動 gst-launch-1.0 失敗：{e}"))?;
+    let started_unix = crate::update::now_unix();
+    let log_dir = record_log_dir();
+    std::fs::create_dir_all(&log_dir)
+        .map_err(|e| format!("無法建立 log 目錄 {}：{e}", log_dir.display()))?;
+    let log_path = record_log_path(started_unix);
+    let x264_available = Encoder::X264
+        .required_elements()
+        .iter()
+        .all(|e| gst_element_available(e));
+    let plans = restart_plans(encoder, &audio_plan, x264_available);
+    let child = spawn_gst(encoder, raw_fd, session.node_id, &output, &audio_plan, &log_path, 1, opts.fps, opts.bitrate_kbps)?;
     let gst_pid = child.id();
     let stop = std::sync::Arc::new(StopControl::new());
-    spawn_stop_monitor(gst_pid, stop.clone());
-    // Confirm gst actually opened the output file (filesink creates
-    // it on first buffer); fail fast with the log if it died early.
+    let current_pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(gst_pid));
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    spawn_stop_monitor(current_pid.clone(), active.clone(), stop.clone());
+    // Supervisor: gst exiting without a stop request (audio branch
+    // error, VAAPI renegotiation, PipeWire stream death — the 11 s
+    // cutoff) restarts degraded into a new segment instead of
+    // ending the recording. Portal session/fd stay valid.
+    let outputs = std::sync::Arc::new(std::sync::Mutex::new(vec![output.clone()]));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<i32>();
+    {
+        let stop = stop.clone();
+        let current_pid = current_pid.clone();
+        let active = active.clone();
+        let outputs = outputs.clone();
+        let log_path = log_path.clone();
+        let base_output = output.clone();
+        let node_id = session.node_id;
+        let fps = opts.fps;
+        let bitrate_kbps = opts.bitrate_kbps;
+        std::thread::spawn(move || {
+            let mut child = child;
+            let mut part = 1u32;
+            let code = loop {
+                let status = child.wait();
+                let code = status.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+                if stop.requested() || part as usize >= plans.len() {
+                    break code;
+                }
+                part += 1;
+                let (enc, audio) = &plans[(part - 1) as usize];
+                let seg = segment_output(&base_output, part);
+                eprintln!(
+                    "rustshot: gst 意外退出（exit {code}），降級續錄 part{part}（{}，audio={}）：{}",
+                    enc.element(),
+                    audio.has_audio(),
+                    seg.display()
+                );
+                let _ = std::process::Command::new("notify-send")
+                    .args([
+                        "--app-name=rustshot",
+                        "--icon=rustshot",
+                        "rustshot 錄影中斷，已自動續錄",
+                        &format!("第 {part} 段：{}\nlog：{}", seg.display(), log_path.display()),
+                    ])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                std::thread::sleep(Duration::from_millis(500));
+                if stop.requested() {
+                    break code;
+                }
+                match spawn_gst(*enc, raw_fd, node_id, &seg, audio, &log_path, part, fps, bitrate_kbps) {
+                    Ok(next) => {
+                        current_pid.store(next.id(), std::sync::atomic::Ordering::SeqCst);
+                        if let Ok(mut list) = outputs.lock() {
+                            list.push(seg.clone());
+                        }
+                        let state = RecordState {
+                            recorder_pid: std::process::id(),
+                            gst_pid: next.id(),
+                            output: seg,
+                            started_unix,
+                        };
+                        let _ = std::fs::write(state_path(), format_state(&state));
+                        child = next;
+                    }
+                    Err(e) => {
+                        eprintln!("rustshot: 續錄啟動失敗：{e}");
+                        break code;
+                    }
+                }
+            };
+            active.store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = done_tx.send(code);
+        });
+    }
+    // Confirm gst opened the output (filesink creates it on first
+    // buffer); if every attempt died, fail fast with the log tail.
     {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             if output.exists() {
                 break;
             }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let _ = std::fs::remove_file(state_path());
-                    let tail = std::fs::read_to_string(&log_path)
-                        .unwrap_or_default()
-                        .lines()
-                        .rev()
-                        .take(5)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    return Err(format!(
-                        "錄影啟動失敗（gst exit {}），沒有建立輸出檔 {}。log 尾段：\n{tail}",
-                        status.code().unwrap_or(-1),
-                        output.display()
-                    ));
-                }
-                _ if Instant::now() >= deadline => {
-                    eprintln!(
-                        "rustshot: 警告，輸出檔尚未建立（{}），錄影繼續等待串流…",
-                        output.display()
-                    );
-                    break;
-                }
-                _ => std::thread::sleep(Duration::from_millis(100)),
+            if !active.load(std::sync::atomic::Ordering::SeqCst) {
+                let tail = std::fs::read_to_string(&log_path)
+                    .unwrap_or_default()
+                    .lines()
+                    .rev()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Err(format!(
+                    "錄影啟動失敗，沒有建立輸出檔 {}。log：{}\n{tail}",
+                    output.display(),
+                    log_path.display()
+                ));
             }
+            if Instant::now() >= deadline {
+                eprintln!("rustshot: 警告，輸出檔尚未建立（{}），繼續等待串流…", output.display());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -1390,7 +1570,7 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
         recorder_pid: std::process::id(),
         gst_pid,
         output: output.clone(),
-        started_unix: crate::update::now_unix(),
+        started_unix,
     };
     let _ = std::fs::write(state_path(), format_state(&state));
     println!(
@@ -1402,6 +1582,7 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
         },
         output.display()
     );
+    println!("log: {}", log_path.display());
 
     // Floating control window; returns when gst exits.
     let started = Instant::now();
@@ -1431,6 +1612,8 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
         ..Default::default()
     };
     let app_output = output.clone();
+    let app_active = active.clone();
+    let watch_active = active.clone();
     let app_stop = stop.clone();
     let app_capsule = capsule.clone();
     let hide_at = if opts.show_capsule {
@@ -1450,7 +1633,7 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
             let ctx = cc.egui_ctx.clone();
             let watch_capsule = app_capsule.clone();
             std::thread::spawn(move || loop {
-                if !pid_alive(gst_pid) {
+                if !watch_active.load(std::sync::atomic::Ordering::SeqCst) {
                     ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
                     ctx.request_repaint();
                     break;
@@ -1465,7 +1648,7 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
                 std::thread::sleep(Duration::from_millis(100));
             });
             Ok(Box::new(ControlApp {
-                gst_pid,
+                active: app_active,
                 output: app_output,
                 started,
                 stopping: false,
@@ -1486,20 +1669,13 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
         stop.request();
     }
 
-    // Bounded wait: the escalation monitor guarantees SIGKILL by
-    // 5 s after a stop request; never wait forever here.
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if !stop.requested() {
-                    stop.request();
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => return Err(format!("等待編碼程序失敗：{e}")),
-        }
-    };
+    // Supervisor owns gst; if the window closed while recording
+    // is still active that means stop, otherwise it already ended.
+    if active.load(std::sync::atomic::Ordering::SeqCst) && !stop.requested() {
+        stop.request();
+    }
+    let status_code = done_rx.recv_timeout(Duration::from_secs(10)).unwrap_or(-1);
+    let status = status_code;
     let forced = stop.forced();
     let _ = std::fs::remove_file(state_path());
     session.close();
@@ -1507,7 +1683,8 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
     // child.wait() above means gst got SIGINT, pushed EOS, and exited:
     // the file is finalized. Verify it really landed on disk before
     // telling the user it saved.
-    let size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+    let segment_files = outputs.lock().map(|l| l.clone()).unwrap_or_else(|_| vec![output.clone()]);
+    let size: u64 = segment_files.iter().map(|f| std::fs::metadata(f).map(|m| m.len()).unwrap_or(0)).sum();
     if size == 0 {
         let tail = std::fs::read_to_string(&log_path)
             .unwrap_or_default()
@@ -1520,9 +1697,10 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
             .collect::<Vec<_>>()
             .join("\n");
         let msg = format!(
-            "錄影失敗（gst exit {}），沒有產出檔案（{}）。log 尾段：\n{tail}",
-            status.code().unwrap_or(-1),
-            output.display()
+            "錄影失敗（gst exit {}），沒有產出檔案（{}）。log：{}\nlog 尾段：\n{tail}",
+            status,
+            output.display(),
+            log_path.display()
         );
         let _ = std::process::Command::new("notify-send")
             .args([
@@ -1537,7 +1715,7 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
             .status();
         return Err(msg);
     }
-    println!("saved: {} ({} bytes)", output.display(), size);
+    println!("saved: {} ({} bytes, {} segment(s)) log: {}", output.display(), size, segment_files.len(), log_path.display());
     if forced {
         eprintln!(
             "rustshot: 錄影被強制停止，檔案可能損壞：{}",
@@ -1567,7 +1745,7 @@ mod tests {
     #[test]
     fn pipeline_shape_per_encoder() {
         let out = PathBuf::from("/tmp/out.mp4");
-        let args = pipeline_args(Encoder::X264, 7, 42, &out, &AudioPlan::silent());
+        let args = pipeline_args(Encoder::X264, 7, 42, &out, &AudioPlan::silent(), 30, 6000);
         assert_eq!(
             args[0], "-e",
             "EOS-on-shutdown is required for mp4 finalization"
@@ -1578,7 +1756,7 @@ mod tests {
         assert!(!args.contains(&"pulsesrc".to_string()));
         assert!(args.contains(&"fd=7".to_string()));
         assert!(args.contains(&"path=42".to_string()));
-        assert!(args.contains(&"video/x-raw,framerate=60/1".to_string()));
+        assert!(args.contains(&"video/x-raw,framerate=30/1".to_string()));
         assert!(args.contains(&"x264enc".to_string()));
         assert!(args.contains(&"mp4mux".to_string()));
         assert!(args.contains(&"fragment-duration=1000".to_string()));
@@ -1591,13 +1769,15 @@ mod tests {
             9,
             &PathBuf::from("/tmp/out.webm"),
             &AudioPlan::silent(),
+            30,
+            6000,
         );
         assert!(args.contains(&"vp9enc".to_string()));
         assert!(args.contains(&"webmmux".to_string()));
         assert_eq!(Encoder::Vp9.extension(), "webm");
         assert_eq!(Encoder::VaapiH264.extension(), "mp4");
         // VAAPI path must not run a CPU videoconvert before upload.
-        let vaapi = pipeline_args(Encoder::VaapiH264, 7, 42, &out, &AudioPlan::silent());
+        let vaapi = pipeline_args(Encoder::VaapiH264, 7, 42, &out, &AudioPlan::silent(), 30, 6000);
         assert!(!vaapi.contains(&"videoconvert".to_string()));
         assert!(vaapi.contains(&"vaapipostproc".to_string()));
         assert!(args.contains(&"videoconvert".to_string()));
@@ -1611,7 +1791,7 @@ mod tests {
             encoder_element: "avenc_aac",
             parser_element: "aacparse",
         };
-        let args = pipeline_args(Encoder::X264, 7, 42, &out, &system);
+        let args = pipeline_args(Encoder::X264, 7, 42, &out, &system, 30, 6000);
         assert!(args.contains(&"pulsesrc".to_string()));
         assert!(args.contains(&"device=alsa_output.pci.analog-stereo.monitor".to_string()));
         assert!(args.contains(&"avenc_aac".to_string()));
@@ -1626,7 +1806,7 @@ mod tests {
             encoder_element: "avenc_aac",
             parser_element: "aacparse",
         };
-        let args = pipeline_args(Encoder::X264, 7, 42, &out, &mic_only);
+        let args = pipeline_args(Encoder::X264, 7, 42, &out, &mic_only, 30, 6000);
         assert!(args.contains(&"device=alsa_input.pci.analog-stereo".to_string()));
         assert_eq!(args.iter().filter(|a| *a == "pulsesrc").count(), 1);
 
@@ -1635,13 +1815,27 @@ mod tests {
             encoder_element: "opusenc",
             parser_element: "opusparse",
         };
-        let args = pipeline_args(Encoder::Vp9, 7, 42, &PathBuf::from("/tmp/out.webm"), &both);
+        let args = pipeline_args(Encoder::Vp9, 7, 42, &PathBuf::from("/tmp/out.webm"), &both, 30, 6000);
         assert_eq!(args.iter().filter(|a| *a == "pulsesrc").count(), 2);
         assert!(args.contains(&"audiomixer".to_string()));
         assert!(args.contains(&"name=amix".to_string()));
         assert_eq!(args.iter().filter(|a| *a == "amix.").count(), 2);
         assert!(args.contains(&"opusenc".to_string()));
         assert!(args.contains(&"webmmux".to_string()));
+    }
+
+    #[test]
+    fn segment_and_restart_ladder() {
+        let base = PathBuf::from("/tmp/rec.mp4");
+        assert_eq!(segment_output(&base, 1), base);
+        assert_eq!(segment_output(&base, 2), PathBuf::from("/tmp/rec-part2.mp4"));
+        let audio = AudioPlan { devices: vec!["sink.monitor".into()], encoder_element: "avenc_aac", parser_element: "aacparse" };
+        let plans = restart_plans(Encoder::VaapiH264, &audio, true);
+        assert_eq!(plans.len(), 3);
+        assert!(plans[0].1.has_audio());
+        assert!(!plans[1].1.has_audio());
+        assert_eq!(plans[2].0, Encoder::X264);
+        assert_eq!(restart_plans(Encoder::X264, &AudioPlan::silent(), true).len(), 1);
     }
 
     #[test]
