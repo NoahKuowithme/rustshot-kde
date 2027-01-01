@@ -194,15 +194,7 @@ fn cmd_check() -> ExitCode {
     } else {
         println!("[warn] 找不到 wl-copy：複製功能不可用，請安裝 wl-clipboard，或只用存檔");
     }
-    let has = |cmd: &str| {
-        std::process::Command::new(cmd)
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    };
+    let has = record::command_available;
     if has("tesseract") {
         println!("[ok] tesseract 可用（取出文字）");
     } else {
@@ -279,8 +271,8 @@ fn cmd_check() -> ExitCode {
     } else {
         println!("[warn] 沒有 Opus 編碼器：WebM 錄影無聲（gstreamer1.0-plugins-base）");
     }
+    let cfg = config::load();
     {
-        let cfg = config::load();
         println!(
             "[ok] 錄影偏好：系統聲音{}、麥克風{}、膠囊{}（選項面板或 ~/.config/rustshot/config.toml）",
             if cfg.system_audio() { "開" } else { "關" },
@@ -292,7 +284,6 @@ fn cmd_check() -> ExitCode {
             }
         );
     }
-    let cfg = config::load();
     let (repo, source) = update::resolve_repo(
         std::env::var("RUSTSHOT_UPDATE_REPO").ok().as_deref(),
         cfg.update_repo.as_deref(),

@@ -1,6 +1,6 @@
 [package]
 name = "rustshot"
-version = "0.3.10"
+version = "0.3.12"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Clean-room Rust screenshot and screen recording tool for KDE Plasma Wayland (unofficial)"
@@ -25,3 +25,8 @@ libc = "0.2"
 
 [profile.release]
 opt-level = 3
+# Smaller binary = less page-in on every PrintScreen launch.
+# (panic stays unwind: export_png relies on catch_unwind.)
+strip = true
+lto = "thin"  # fat measured >4 min build on the VM for unproven size gain
+codegen-units = 1

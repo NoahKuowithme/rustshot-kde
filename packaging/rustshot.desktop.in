@@ -1,0 +1,45 @@
+[Desktop Entry]
+Type=Application
+Name=Rustshot
+Name[zh_TW]=Rustshot 螢幕截圖
+GenericName=Screenshot Tool
+GenericName[zh_TW]=螢幕截圖工具
+Comment=Screenshot and screen recording tool for KDE Plasma Wayland (unofficial)
+Comment[zh_TW]=KDE Plasma Wayland 螢幕截圖與錄影工具（非官方）
+Exec=@EXEC@ gui
+Icon=rustshot
+Terminal=false
+Categories=Graphics;Utility;Qt;KDE;
+Keywords=screenshot;screen recording;capture;snip;螢幕截圖;截圖;錄影;螢幕錄影;
+StartupWMClass=rustshot
+X-KDE-StartupNotify=false
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
+X-KDE-Shortcuts=Print
+Actions=RegionScreenshot;FullScreenshot;ScreenRecording;CheckUpdate;
+
+[Desktop Action RegionScreenshot]
+Name=Region Screenshot
+Name[zh_TW]=框選截圖
+Icon=rustshot
+Exec=@EXEC@ gui
+
+[Desktop Action FullScreenshot]
+Name=Full Screen Screenshot
+Name[zh_TW]=全螢幕截圖
+Icon=rustshot
+Exec=@EXEC@ full
+X-KDE-Shortcuts=Shift+Print
+
+[Desktop Action ScreenRecording]
+Name=Screen Recording
+Name[zh_TW]=螢幕錄影
+Icon=rustshot
+Exec=@EXEC@ record
+X-KDE-Shortcuts=Meta+Shift+R
+
+[Desktop Action CheckUpdate]
+Name=Check for Updates
+Name[zh_TW]=檢查更新
+Icon=rustshot
+Exec=@EXEC@ update --check
+Terminal=true

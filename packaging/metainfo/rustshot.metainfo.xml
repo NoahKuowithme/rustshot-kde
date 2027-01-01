@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>rustshot</id>
+  <name>Rustshot</name>
+  <name xml:lang="zh_TW">Rustshot 螢幕截圖</name>
+  <summary>Screenshot and screen recording tool for KDE Plasma Wayland</summary>
+  <summary xml:lang="zh_TW">KDE Plasma Wayland 螢幕截圖與錄影工具</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer_name>rustshot contributors</developer_name>
+  <description>
+    <p>
+      Rustshot is a clean-room Rust screenshot and screen recording tool
+      for KDE Plasma on Wayland. It is unofficial and not affiliated
+      with KDE or any other screenshot tool. It does not run in the
+      background: it starts when you take a screenshot and exits when
+      you are done.
+    </p>
+    <ul>
+      <li>Region selection with resize handles and in-place annotation (pen, highlighter, line, arrow, rectangle, ellipse, pixelate, text)</li>
+      <li>Copy, save, save-as, OCR text extraction, and export from the selection action bar</li>
+      <li>Full screen, current screen, and active window capture through KWin ScreenShot2</li>
+      <li>Screen recording with optional system/microphone audio through the ScreenCast portal and PipeWire; control capsule auto-hides so it is not recorded</li>
+      <li>Self-update from GitHub Releases with SHA256 verification</li>
+    </ul>
+    <p xml:lang="zh_TW">
+      Rustshot 是為 KDE Plasma Wayland 從零重寫的 Rust 螢幕截圖與錄影
+      工具，非官方，與 KDE 或其他截圖工具無關聯。不常駐：截圖時才
+      啟動，完成即退出。
+    </p>
+    <ul xml:lang="zh_TW">
+      <li>框選加調整把手與即時標註（畫筆、螢光筆、直線、箭頭、矩形、橢圓、馬賽克、文字）</li>
+      <li>選區動作列：複製、儲存、另存為、取出文字（OCR）、匯出</li>
+      <li>透過 KWin ScreenShot2 擷取全螢幕、目前螢幕與作用中視窗</li>
+      <li>透過 ScreenCast portal 與 PipeWire 螢幕錄影（可錄系統聲音與麥克風）；控制膠囊自動隱藏、不入鏡</li>
+      <li>從 GitHub Releases 自我更新，含 SHA256 驗證</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">rustshot.desktop</launchable>
+  <categories>
+    <category>Graphics</category>
+    <category>Utility</category>
+    <category>Qt</category>
+    <category>KDE</category>
+  </categories>
+  <keywords>
+    <keyword>screenshot</keyword>
+    <keyword>screen recording</keyword>
+    <keyword>capture</keyword>
+    <keyword xml:lang="zh_TW">螢幕截圖</keyword>
+    <keyword xml:lang="zh_TW">截圖</keyword>
+    <keyword xml:lang="zh_TW">錄影</keyword>
+    <keyword xml:lang="zh_TW">螢幕錄影</keyword>
+  </keywords>
+  <url type="homepage">https://github.com/NoahKuowithme/rustshot-kde</url>
+  <provides>
+    <binary>rustshot</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.3.7" date="2026-12-30">
+      <description>
+        <p>Copy freeze fix: wl-copy stderr is no longer piped (the forked selection holder inherited the pipe and the drain-thread join blocked the overlay forever); the child is setsid-detached so the clipboard holder survives our exit.</p>
+        <p xml:lang="zh_TW">複製凍結修復：wl-copy stderr 不再走 pipe（fork 出的 selection 持有者繼承 pipe，排空執行緒 join 永遠等不到 EOF 而卡死 overlay）；子程序 setsid 分離，剪貼簿持有者不隨本程式退出被帶走。</p>
+      </description>
+    </release>
+    <release version="0.3.6" date="2026-12-30">
+      <description>
+        <p>Recording audio (system sound on by default, microphone optional; AAC/Opus; honest silent degradation when components are missing) and a control capsule that auto-hides after 1s so it is not recorded; stop from the tray icon or bring the capsule back from its menu.</p>
+        <p xml:lang="zh_TW">錄影聲音（系統聲音預設開、麥克風可選；AAC/Opus；缺元件誠實降級無聲）與控制膠囊 1 秒後自動隱藏不入鏡；用系統匣圖示停止，或從其選單叫回膠囊。</p>
+      </description>
+    </release>
+    <release version="0.3.5" date="2026-12-30">
+      <description>
+        <p>Recording stop deadlock fix: process liveness reads /proc state, so an exited-but-unreaped (zombie) gst-launch counts as stopped; the capsule closes immediately instead of sticking at forced stopping.</p>
+        <p xml:lang="zh_TW">錄影停止死鎖修復：程序存活判定讀 /proc 狀態，已退出未收割的 zombie gst-launch 視為已停止，膠囊立即關閉，不再卡在強制停止中。</p>
+      </description>
+    </release>
+    <release version="0.3.4" date="2026-12-30">
+      <description>
+        <p>Recording stop fix (gst-launch -e EOS-on-shutdown, capsule stop button no longer covered by the drag area, SIGINT/SIGTERM/SIGKILL stop escalation) and a system-tray icon while recording: left click stops, right-click menu stops or opens the save folder.</p>
+        <p xml:lang="zh_TW">錄影停止修復（gst-launch -e EOS 收尾、膠囊停止鈕不再被拖曳區蓋住、SIGINT/SIGTERM/SIGKILL 停止升級）與錄影期間系統匣圖示：左鍵停止、右鍵選單停止或開啟存檔資料夾。</p>
+      </description>
+    </release>
+    <release version="0.3.3" date="2026-12-30">
+      <description>
+        <p>Post-save preview card inside the overlay: thumbnail, file name, full save path, and size, with change-location (move, no overwrite), open-folder, and copy-path actions; click elsewhere, Esc, or the 8s countdown (paused on hover) exits.</p>
+        <p xml:lang="zh_TW">overlay 內存檔預覽卡：縮圖、檔名、完整存檔路徑與大小，可更改位置（移動、不覆寫）、開啟資料夾、複製路徑；點其他地方、Esc 或 8 秒倒數（hover 暫停）即退出。</p>
+      </description>
+    </release>
+    <release version="0.3.2" date="2026-12-30">
+      <description>
+        <p>Global shortcut registration: X-KDE-Shortcuts declarations (Print, Shift+Print, Meta+Shift+R) plus a kglobalaccel symlink, so rustshot appears in System Settings -&gt; Shortcuts; check diagnoses the registration.</p>
+        <p xml:lang="zh_TW">全域快捷鍵註冊：X-KDE-Shortcuts 宣告（Print、Shift+Print、Meta+Shift+R）加 kglobalaccel 連結，系統設定 → 快捷鍵搜得到 rustshot；check 新增註冊診斷。</p>
+      </description>
+    </release>
+    <release version="0.3.1" date="2026-12-30">
+      <description>
+        <p>KDE Plasma app integration: own icon, full desktop entry with right-click actions, AppStream metainfo for Discover, window app_id, and a check fix that recognizes the deb-installed authorization desktop file.</p>
+        <p xml:lang="zh_TW">KDE Plasma app 整合：自有圖示、完整 desktop 檔與右鍵 Actions、Discover 用的 AppStream metainfo、視窗 app_id，並修正 check 誤報 deb 版授權檔。</p>
+      </description>
+    </release>
+    <release version="0.3.0" date="2026-12-30">
+      <description>
+        <p>Screen recording (video only) through the ScreenCast portal and PipeWire, Debian package, and a GitHub Releases self-update client.</p>
+        <p xml:lang="zh_TW">透過 ScreenCast portal 與 PipeWire 螢幕錄影（只有影像）、deb 打包、GitHub Releases 自我更新用戶端。</p>
+      </description>
+    </release>
+  </releases>
+</component>

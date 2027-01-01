@@ -1,0 +1,6 @@
+# Rust build artifacts
+/target/
+
+# Release packaging artifacts (prebuilt binary / tarball are not source)
+/bin/
+*.tar.gz

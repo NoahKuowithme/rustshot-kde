@@ -1,3 +1,58 @@
+rustshot (0.3.12) unstable; urgency=medium
+
+  * Performance audit round 2 (startup / RAM / recording):
+    - Capture conversion is in place in the pipe buffer: no second
+      full-frame allocation (zero-filled, then overwritten) while
+      the raw bytes are alive. Peak RSS drops by one frame
+      (~14.7 MB at 2560x1440); conversion measured ~15.2 -> ~10.2
+      ms/frame in the VM perf probe even through the copying
+      wrapper, and the capture path no longer copies at all.
+    - Unannotated copy/save encodes straight from the frozen frame
+      (selection rows streamed to the PNG encoder) instead of
+      cloning up to a full frame first; the preview thumbnail is
+      sampled from the selection without materializing the crop.
+    - Recording availability probe (gst-inspect registry load) is
+      deferred until recording intent (bottom-bar hover or the
+      record button) instead of running on every screenshot. The
+      record button stays clickable while probing; menu rows enable
+      when components check out.
+    - Recording: the post-encoder queue is bounded (240 buffers /
+      64 MiB, non-leaky) instead of unlimited, so a stalled
+      mux/filesink backpressures instead of growing RAM forever.
+    - Overlay: visuals set once, no per-frame rect/banner clones,
+      preview-card repaint 100 -> 250 ms.
+    - PNG filter stays Adaptive (measured: fixed Paeth ~2x faster
+      on smooth UI frames but slower/larger on noisy frames).
+
+ -- rustshot contributors
+
+rustshot (0.3.11) unstable; urgency=medium
+
+  * Performance audit (startup / memory / recording load):
+    - PNG encode at deflate level 1 instead of level 6: copy/save
+      no longer freezes the overlay for seconds on a noisy 1440p
+      frame (~20-30x faster encode, ~20% larger files).
+    - CJK font bytes are moved into egui instead of copied, and
+      only the font path is kept resident (text annotations
+      re-read it lazily): ~19 MB less resident memory with
+      NotoSansCJK. Known distro font paths are stat-checked
+      before the recursive font-directory scan.
+    - GStreamer element probing uses one gst-inspect listing
+      (cached) instead of ~25 per-element gst-inspect processes
+      before recording starts; command checks are PATH lookups
+      instead of --version forks.
+    - Recording: GST_DEBUG defaults to warnings/errors only
+      (set GST_DEBUG in the environment for verbose logs);
+      x264 threads capped at 4 so software encoding competes
+      less with the game; capsule repaints on the 1 s timer
+      boundary instead of every 250 ms.
+    - Capture: no NameHasOwner round trip before capturing,
+      1 MiB pipe, pre-sized pixel buffer, per-format conversion
+      loops (RGBA8888 is a plain memcpy).
+    - Release profile: strip + thin LTO + codegen-units=1.
+
+ -- rustshot contributors
+
 rustshot (0.3.10) unstable; urgency=medium
 
   * PrintScreen stops recording: while recording, `rustshot gui`

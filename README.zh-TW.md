@@ -24,6 +24,15 @@ GPL-3.0-or-later（見 `LICENSE`）。
   剪貼簿的標準所有權模型，不是本程式常駐。0.3.7 修複製凍結：
   wl-copy 的 stderr 不可走 pipe，fork 出的持有者會繼承 pipe 使排空
   執行緒 join 永遠阻塞；子程序亦 setsid 分離，不隨本程式退出被帶走。）
+- 效能（0.3.12 審計）：擷取轉換直接在 pipe buffer 內完成（峰值
+  RSS 少一整幀，1440p 約 14.7 MB）、無標註複製／存檔不複製整幀
+  直接編碼、GStreamer 探測延後到真的要用錄影時才跑。
+  先前（0.3.11）：PNG 複製／存檔改 deflate level 1（噪聲畫面
+  比 level 6 快約 20-30 倍、檔案約大 20%），overlay 不再凍結數秒；
+  CJK 字型 move 進 UI toolkit 不再複製（NotoSansCJK 少常駐約
+  19 MB）；GStreamer 探測改單次 `gst-inspect` 清單＋快取（原約
+  25 個程序）；錄影 log 預設只記 warning/error（設 `GST_DEBUG`
+  可恢復詳細 log），軟體 x264 上限 4 threads。
 - 上方置中浮動圖示工具列：復原／重做、框選、畫筆、螢光筆、直線、
   箭頭、矩形、橢圓、馬賽克、文字、刪除全部標註、標註設定
   （顏色／粗細）。Hover 顯示繁中 tooltip，選中工具有高亮底色。
@@ -285,7 +294,7 @@ rustshot、Print／Shift+Print／Meta+Shift+R 是否真的觸發）；
 0.1.0 已在實機驗證 ScreenShot2 授權擷取可用；擷取後端未變，
 `CaptureActiveWindow` 簽名已查介面文件核實但未實機跑過。
 
-已在 VM 驗證：`cargo test` 77 個單元測試（座標/選區幾何、標註模型與
+已在 VM 驗證：`cargo test` 81 個單元測試（座標/選區幾何、標註模型與
 光柵化、像素格式、PNG、存檔/錄影路徑解析、錄影 pipeline 組裝與狀態檔、
 更新版本比較與 Release 資產選擇 fixture、授權 desktop 檔
 XDG 搜尋與 Exec 比對、desktop 範本 X-KDE-Shortcuts 宣告與

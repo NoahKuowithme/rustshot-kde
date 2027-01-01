@@ -99,6 +99,11 @@ impl Encoder {
             Encoder::X264 => &[
                 "x264enc",
                 "tune=zerolatency",
+                // Cap encoder threads: x264 auto uses ~1.5x cores,
+                // which competes with the game on many-core CPUs.
+                // 4 threads keeps 1440p30 veryfast ahead of realtime
+                // with far less scheduler/cache pressure.
+                "threads=4",
                 "speed-preset={x264_preset}",
                 "bitrate={bitrate_kbps}",
                 "key-int-max={gop}",
@@ -297,7 +302,12 @@ pub fn pipeline_args(
         args.extend(["videoconvert".into(), "!".into(), "queue".into(), "!".into()]);
     }
     args.extend(encoder.video_segment(bitrate_kbps, fps, quality));
-    args.extend(["!".into(), "queue".into(), "max-size-buffers=0".into(), "max-size-bytes=0".into(), "max-size-time=0".into(), "!".into(), "mux.".into()]);
+    // Bounded, non-leaky: encoded frames waiting on a stalled
+    // mux/filesink apply backpressure instead of growing RAM
+    // without limit (was max-size-*=0 = unlimited). Dropping
+    // encoded frames (leaky) would corrupt the GOP, so cap by
+    // bytes/buffers only: 64 MiB is minutes of encoded video.
+    args.extend(["!".into(), "queue".into(), "max-size-buffers=240".into(), "max-size-bytes=67108864".into(), "max-size-time=0".into(), "!".into(), "mux.".into()]);
     match audio.devices.len() {
         0 => {}
         1 => {
@@ -324,7 +334,60 @@ pub fn pipeline_args(
     args
 }
 
+/// Parse `gst-inspect-1.0` (no arguments) element listing:
+/// lines look like `pluginname:  elementname:  Description`.
+/// Pure function, unit-tested; the caller falls back to
+/// per-element probes when the listing looks unusable.
+pub fn parse_gst_inspect_list(text: &str) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(_plugin), Some(element), Some(_desc)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let element = element.trim();
+        if !element.is_empty()
+            && element
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            out.insert(element.to_string());
+        }
+    }
+    out
+}
+
+/// All installed GStreamer element names from ONE gst-inspect
+/// process, cached for the process lifetime. The old probe forked
+/// gst-inspect per element (~25 processes before a recording could
+/// start, each reloading the registry). None = listing failed or
+/// looked truncated; callers then probe per element as before.
+fn gst_element_set() -> Option<&'static std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<Option<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        let out = std::process::Command::new("gst-inspect-1.0")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let set = parse_gst_inspect_list(&String::from_utf8_lossy(&out.stdout));
+        // A real install lists hundreds of elements; a handful
+        // means the format changed under us — do not trust it.
+        (set.len() >= 50).then_some(set)
+    })
+    .as_ref()
+}
+
 fn gst_element_available(element: &str) -> bool {
+    if let Some(set) = gst_element_set() {
+        return set.contains(element);
+    }
     std::process::Command::new("gst-inspect-1.0")
         .arg(element)
         .stdout(std::process::Stdio::null())
@@ -334,14 +397,24 @@ fn gst_element_available(element: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn command_available(cmd: &str) -> bool {
-    std::process::Command::new(cmd)
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+/// PATH lookup without forking the command: `--version` probes on
+/// the startup path cost a process spawn (and, for gst-launch, a
+/// full GStreamer registry load) just to answer "is it installed".
+pub(crate) fn command_available(cmd: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if cmd.contains('/') {
+        return std::fs::metadata(cmd)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+    }
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        std::fs::metadata(dir.join(cmd))
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -1261,7 +1334,16 @@ impl eframe::App for ControlApp {
                     .on_hover_text(&path);
                 });
             });
-        ctx.request_repaint_after(Duration::from_millis(if self.visible { 250 } else { 1000 }));
+        // Timer/blink granularity is 1 s: repaint on the second
+        // boundary instead of a fixed 250 ms poll (4x fewer
+        // wakeups/GPU frames while the capsule is visible; hidden
+        // stays 1 s so show/stop state is still picked up).
+        let repaint_ms = if self.visible {
+            1000 - (self.started.elapsed().as_millis() % 1000) as u64 + 20
+        } else {
+            1000
+        };
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
     }
 }
 
@@ -1425,7 +1507,15 @@ fn spawn_gst(
         });
     }
     cmd.args(&args)
-        .env("GST_DEBUG", "pipewiresrc:4,pulsesrc:4,vaapi*:3,mp4mux:3,default:2")
+        // Warnings/errors only by default: the old INFO-level
+        // pipewiresrc/pulsesrc debug wrote continuously to the log
+        // file during gameplay (CPU + IO for diagnostics nobody
+        // reads unless recording broke). Set GST_DEBUG in the
+        // environment to get the verbose log back.
+        .env(
+            "GST_DEBUG",
+            std::env::var("GST_DEBUG").unwrap_or_else(|_| "default:2".to_string()),
+        )
         .stdout(log)
         .stderr(log_err)
         .spawn()
@@ -1680,7 +1770,7 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
                     ctx.request_repaint();
                     std::thread::sleep(Duration::from_millis(300));
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(250));
             });
             Ok(Box::new(ControlApp {
                 active: app_active,
@@ -1776,6 +1866,24 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gst_inspect_list_parsing() {
+        let text = "coreelements:  queue: Queue\ncoreelements:  filesink: File Sink\nvaapi:  vaapih264enc: VAAPI H264 encoder\nTotal count: 3 plugins, 3 features\n";
+        let set = parse_gst_inspect_list(text);
+        assert!(set.contains("queue"));
+        assert!(set.contains("filesink"));
+        assert!(set.contains("vaapih264enc"));
+        assert!(!set.contains("coreelements"));
+        assert!(parse_gst_inspect_list("").is_empty());
+    }
+
+    #[test]
+    fn x264_threads_capped() {
+        let out = PathBuf::from("/tmp/out.mp4");
+        let args = pipeline_args(Encoder::X264, 7, 42, &out, &AudioPlan::silent(), 30, 20000, "high");
+        assert!(args.iter().any(|a| a == "threads=4"), "{args:?}");
+    }
 
     #[test]
     fn pipeline_shape_per_encoder() {

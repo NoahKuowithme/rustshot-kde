@@ -26,6 +26,18 @@ Project license: GPL-3.0-or-later (see `LICENSE`).
   stderr must not be piped, because the forked holder inherits the pipe
   and a drain-thread join then blocks forever; the child is also
   setsid-detached so it survives our exit.)
+- Performance (0.3.12 audit): capture conversion is in place in
+  the pipe buffer (peak RSS down one full frame, ~14.7 MB at
+  1440p), unannotated copy/save encodes without cloning the frame,
+  and the GStreamer probe runs only when recording is intended.
+  Earlier (0.3.11): PNG copy/save encodes at deflate
+  level 1 (~20-30x faster than level 6 on noisy frames, ~20%
+  larger files) so the overlay never freezes for seconds; the
+  CJK font is moved into the UI toolkit instead of copied
+  (~19 MB less resident with NotoSansCJK); GStreamer probing is
+  one cached `gst-inspect` listing instead of ~25 processes;
+  recording logs warnings/errors only unless `GST_DEBUG` is set,
+  and software x264 is capped at 4 threads.
 - Centered floating icon toolbar at the top: undo/redo, select, pen,
   highlighter, line, arrow, rectangle, ellipse, pixelate, text, delete
   all annotations, annotation settings (color/thickness). Tooltips on
@@ -346,7 +358,7 @@ verified on real hardware with 0.1.0; the capture backend is unchanged,
 and the `CaptureActiveWindow` signature was verified against the
 interface documentation but not yet run on hardware.
 
-Verified on the VM: 77 unit tests (coordinate/selection geometry,
+Verified on the VM: 81 unit tests (coordinate/selection geometry,
 annotation model and rasterization, pixel formats, PNG, save/recording
 path resolution, recording pipeline assembly and state file, update
 version comparison and release-asset selection fixtures,
