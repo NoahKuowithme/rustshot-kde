@@ -327,3 +327,4 @@ Release，改版本號 push 即可。
 
 tarball 版：`./uninstall.sh` 移除 binary、授權 .desktop 檔與圖示。
 deb 版：`sudo apt remove rustshot`。Print 鍵綁定請手動改回原本的截圖工具。
+- Discord 低錄影模式：選項面板開關或 `record_low_mode = true`／CLI `record --discord`，5 秒自動停止封裝、1080p30、10Mbps H.264+AAC，檔案約 6.4MB（上限 20MB，超限看門狗提早停），膠囊即時顯示倒數與大小。

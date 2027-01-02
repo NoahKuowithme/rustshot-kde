@@ -391,3 +391,4 @@ Tarball install: `./uninstall.sh` removes the binary, the
 authorization desktop file, the icon, and the kglobalaccel link. Deb
 install: `sudo apt remove rustshot`. Restore the Print binding to
 your previous screenshot tool manually in System Settings → Shortcuts.
+- Discord low recording mode: options toggle or `record_low_mode = true` / CLI `record --discord`; 5s auto-stop, 1080p30, 10Mbps H.264+AAC (~6.4MB, 20MB cap with size watchdog), live countdown/size in capsule.

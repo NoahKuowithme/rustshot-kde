@@ -38,7 +38,10 @@ USAGE:
                                 --fps 30|60|120, --quality
                                 low|balanced|high|ultra,
                                 --max-height 0|1080|720,
-                                --encoder auto|nvenc|vaapi|x264
+                                --encoder auto|nvenc|vaapi|x264;
+                                --discord/--low: Discord 低錄影模式
+                                (5s auto-stop, <=20MB, 1080p30,
+                                10Mbps), --no-low disables
                                 (defaults from config.toml / options)
     rustshot record --stop      Stop the recording in progress
                                 (also: PrintScreen / `rustshot gui`
@@ -327,6 +330,7 @@ fn cmd_record(args: &[String]) -> ExitCode {
     let mut fps = cfg.record_fps();
     let mut quality: &'static str = match cfg.record_quality() { "low" => "low", "balanced" => "balanced", "ultra" => "ultra", _ => "high" };
     let mut max_height = cfg.record_max_height();
+    let mut low_mode = cfg.low_mode();
     let mut encoder_pref: &'static str = match cfg.record_encoder() { "nvenc" => "nvenc", "vaapi" => "vaapi", "x264" => "x264", _ => "auto" };
     let mut i = 0;
     while i < args.len() {
@@ -361,6 +365,8 @@ fn cmd_record(args: &[String]) -> ExitCode {
             }
             "--mic" => microphone = true,
             "--capsule" => show_capsule = true,
+            "--discord" | "--low" => low_mode = true,
+            "--no-low" => low_mode = false,
             "--fps" => {
                 i += 1;
                 match args.get(i).and_then(|v| v.parse::<u32>().ok()) {
@@ -412,8 +418,15 @@ fn cmd_record(args: &[String]) -> ExitCode {
         }
         i += 1;
     }
+    // Discord low mode overrides fps/resolution/bitrate so a 5 s
+    // clip stays far under 20 MB; encoder preference is kept.
+    if low_mode {
+        fps = config::LOW_MODE_FPS;
+        max_height = config::LOW_MODE_MAX_HEIGHT;
+        quality = "low";
+    }
     // Bitrate after fps/quality overrides settle (120 fps scales).
-    let bitrate_kbps = {
+    let bitrate_kbps = if low_mode { config::LOW_MODE_BITRATE_KBPS } else {
         let mut c = cfg.clone();
         c.record_quality = Some(quality.to_string());
         c.record_bitrate_kbps_for_fps(fps)
@@ -435,6 +448,7 @@ fn cmd_record(args: &[String]) -> ExitCode {
         quality,
         max_height,
         encoder_pref,
+        low_mode,
     }) {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {

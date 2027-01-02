@@ -19,6 +19,7 @@
 //!                              # notices, software stays conservative
 //!                              # via a faster x264 preset at low)
 //! record_bitrate_kbps = 20000  # explicit override of record_quality
+//! record_low_mode = false      # Discord low mode: 5s, <=20MB, 1080p30, 10Mbps
 //! record_show_capsule = false  # keep control capsule visible (default off:
 //!                              # it auto-hides so it is not recorded)
 //! ```
@@ -40,6 +41,7 @@ pub struct Config {
     pub record_quality: Option<String>,
     pub record_max_height: Option<u32>,
     pub record_encoder: Option<String>,
+    pub record_low_mode: Option<bool>,
 }
 
 /// FPS choices offered in the options panel. 120 is only reachable
@@ -49,6 +51,14 @@ pub struct Config {
 /// and dropping frames downstream.
 pub const RECORD_FPS_CHOICES: [u32; 3] = [30, 60, 120];
 pub const RECORD_QUALITY_CHOICES: [&str; 4] = ["low", "balanced", "high", "ultra"];
+/// Discord low mode: 5 s clip that stays under Discord's 20 MB
+/// upload cap with a wide safety margin. 10 Mbps video + 160 kbps
+/// AAC for 5 s is ~6.4 MB even if the encoder overshoots 2x.
+pub const LOW_MODE_SECONDS: u64 = 5;
+pub const LOW_MODE_MAX_BYTES: u64 = 20_000_000;
+pub const LOW_MODE_FPS: u32 = 30;
+pub const LOW_MODE_MAX_HEIGHT: u32 = 1080;
+pub const LOW_MODE_BITRATE_KBPS: u32 = 10_000;
 pub const RECORD_ENCODER_CHOICES: [&str; 4] = ["auto", "nvenc", "vaapi", "x264"];
 
 impl Config {
@@ -110,6 +120,7 @@ impl Config {
             _ => 0,
         }
     }
+    pub fn low_mode(&self) -> bool { self.record_low_mode.unwrap_or(false) }
     pub fn record_encoder(&self) -> &str {
         match self.record_encoder.as_deref() {
             Some(e @ ("nvenc" | "vaapi" | "x264")) => e,
@@ -172,6 +183,7 @@ pub fn parse_config(content: &str) -> Config {
             "record_quality" => cfg.record_quality = Some(value.to_string()),
             "record_max_height" => cfg.record_max_height = value.parse().ok(),
             "record_encoder" => cfg.record_encoder = Some(value.to_string()),
+            "record_low_mode" => cfg.record_low_mode = parse_bool(value),
             _ => {}
         }
     }
@@ -312,6 +324,14 @@ mod tests {
         assert_eq!(cfg.record_encoder(), "auto");
     }
 
+    #[test]
+    fn low_mode_defaults_and_budget() {
+        assert!(!parse_config("").low_mode());
+        assert!(parse_config("record_low_mode = true").low_mode());
+        // 5s at video+audio bitrate fits 20MB with >2x margin.
+        let bytes = (LOW_MODE_BITRATE_KBPS as u64 + 160) * 1000 / 8 * LOW_MODE_SECONDS;
+        assert!(bytes * 2 < LOW_MODE_MAX_BYTES, "{bytes}");
+    }
     #[test]
     fn parses_bare_and_single_quoted_values() {
         let cfg = parse_config("update_repo = 'a/b'\nlast_update_check = nope\n");

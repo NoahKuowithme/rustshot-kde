@@ -1347,6 +1347,7 @@ struct ControlApp {
     /// Auto-hide deadline (default: 1s after start so the user sees
     /// recording began, then the capsule leaves the recording).
     hide_at: Option<Instant>,
+    low_mode: bool,
 }
 
 impl eframe::App for ControlApp {
@@ -1436,13 +1437,18 @@ impl eframe::App for ControlApp {
                                 .monospace()
                                 .color(egui::Color32::WHITE),
                         );
-                        let label = if self.has_audio {
-                            "錄影中"
+                        let label = if self.low_mode {
+                            // Live size + countdown for Discord cap.
+                            let size = std::fs::metadata(&self.output).map(|m| m.len()).unwrap_or(0);
+                            let left = crate::config::LOW_MODE_SECONDS.saturating_sub(elapsed);
+                            if self.has_audio { format!("Discord 低錄影 {left}s · {:.1}/20 MB", size as f64/1e6) } else { format!("Discord 低錄影（無聲）{left}s · {:.1}/20 MB", size as f64/1e6) }
+                        } else if self.has_audio {
+                            "錄影中".to_string()
                         } else {
-                            "錄影中（無聲）"
+                            "錄影中（無聲）".to_string()
                         };
                         let resp = ui.label(
-                            egui::RichText::new(label)
+                            egui::RichText::new(&label)
                                 .size(11.0)
                                 .color(egui::Color32::from_rgb(170, 178, 192)),
                         );
@@ -1625,6 +1631,8 @@ pub struct RecordOptions {
     pub max_height: u32,
     /// Encoder preference: auto|nvenc|vaapi|x264.
     pub encoder_pref: &'static str,
+    /// Discord low mode: auto-stop at 5 s / 20 MB (see config).
+    pub low_mode: bool,
 }
 
 /// Record one portal-selected source until stopped (capsule button,
@@ -1755,6 +1763,29 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
     let current_pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(gst_pid));
     let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     spawn_stop_monitor(current_pid.clone(), active.clone(), stop.clone());
+    if opts.low_mode {
+        // Discord low mode watchdog: stop at 5 s, or earlier if the
+        // file somehow approaches 20 MB (encoder VBR overshoot) so
+        // the finalized file stays uploadable. Bitrate is already
+        // capped at 10 Mbps, so this is a safety net, not the norm.
+        let stop = stop.clone();
+        let active = active.clone();
+        let out = output.clone();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                if !active.load(std::sync::atomic::Ordering::SeqCst) || stop.requested() { break; }
+                let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                if t0.elapsed() >= Duration::from_secs(crate::config::LOW_MODE_SECONDS)
+                    || size >= crate::config::LOW_MODE_MAX_BYTES - 1_000_000 {
+                    eprintln!("rustshot: Discord 低錄影模式自動停止（{:.1}s，{:.1} MB）", t0.elapsed().as_secs_f64(), size as f64 / 1e6);
+                    stop.request();
+                    break;
+                }
+            }
+        });
+    }
     // Supervisor: gst exiting without a stop request (audio branch
     // error, VAAPI renegotiation, PipeWire stream death — the 11 s
     // cutoff) restarts degraded into a new segment instead of
@@ -1957,6 +1988,7 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
                 capsule: app_capsule,
                 visible: opts.show_capsule,
                 hide_at,
+                low_mode: opts.low_mode,
             }))
         }),
     );

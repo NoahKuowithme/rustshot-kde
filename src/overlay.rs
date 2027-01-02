@@ -146,6 +146,7 @@ pub struct OverlayApp {
     record_quality: String,
     record_max_height: u32,
     record_encoder: String,
+    record_low_mode: bool,
     delay_secs: u32,
     mode: CaptureMode,
     pending_capture: Option<(CaptureMode, Instant, bool)>,
@@ -359,6 +360,7 @@ impl OverlayApp {
             record_quality: cfg.record_quality().to_string(),
             record_max_height: cfg.record_max_height(),
             record_encoder: cfg.record_encoder().to_string(),
+            record_low_mode: cfg.low_mode(),
             delay_secs: 0,
             mode: CaptureMode::ActiveScreen,
             pending_capture: None,
@@ -1938,6 +1940,10 @@ impl OverlayApp {
                             .color(DIM_TEXT)
                             .size(12.0),
                         );
+                        let label = self.label("Discord 低錄影模式（5 秒自動停、≤20MB、1080p30）", "Discord low mode (5s auto-stop, <=20MB, 1080p30)").to_string();
+                        if ui.checkbox(&mut self.record_low_mode, label).changed() {
+                            let _ = crate::config::save_bool("record_low_mode", self.record_low_mode);
+                        }
                         // Recording fps / quality / resolution / encoder.
                         // Persisted to config.toml; the detached record
                         // process reads them at start.

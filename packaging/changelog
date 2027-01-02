@@ -1,3 +1,12 @@
+rustshot (0.3.14) unstable; urgency=medium
+
+  * Discord low recording mode: 5s auto-stop, <=20MB, 1080p30,
+    10Mbps H.264+AAC, live size/countdown in capsule, size
+    watchdog stops early on encoder overshoot. Options toggle
+    persisted (record_low_mode), CLI --discord/--low/--no-low.
+
+ -- rustshot contributors
+
 rustshot (0.3.13) unstable; urgency=medium
 
   * Recording fps/quality settings + anti-stutter pipeline:
