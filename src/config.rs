@@ -8,7 +8,11 @@
 //! last_update_check = 1735689600  # unix seconds, written by the app
 //! record_system_audio = true   # record default-sink monitor (default on)
 //! record_microphone = false    # record default source (default off)
-//! record_fps = 30              # recording fps cap (default 30, gaming-friendly)
+//! record_fps = 30              # 30|60|120 (default 30, gaming-friendly;
+//!                              # actual rate is also capped by the
+//!                              # display refresh / compositor / encoder)
+//! record_max_height = 0        # 0=native, 1080 or 720 (downscale cap)
+//! record_encoder = "auto"      # auto|nvenc|vaapi|x264
 //! record_quality = "high"      # low|balanced|high|ultra (default high:
 //!                              # 20000 kbps; low 6000, balanced 12000,
 //!                              # ultra 35000; hardware encode barely
@@ -34,7 +38,18 @@ pub struct Config {
     pub record_fps: Option<u32>,
     pub record_bitrate_kbps: Option<u32>,
     pub record_quality: Option<String>,
+    pub record_max_height: Option<u32>,
+    pub record_encoder: Option<String>,
 }
+
+/// FPS choices offered in the options panel. 120 is only reachable
+/// when the display refresh, the compositor screencast stream and
+/// the encoder all sustain it; the pipeline requests it from the
+/// compositor via max-framerate instead of receiving every refresh
+/// and dropping frames downstream.
+pub const RECORD_FPS_CHOICES: [u32; 3] = [30, 60, 120];
+pub const RECORD_QUALITY_CHOICES: [&str; 4] = ["low", "balanced", "high", "ultra"];
+pub const RECORD_ENCODER_CHOICES: [&str; 4] = ["auto", "nvenc", "vaapi", "x264"];
 
 impl Config {
     /// System-audio recording defaults ON (the user asked for sound);
@@ -65,14 +80,40 @@ impl Config {
         }
     }
     pub fn record_bitrate_kbps(&self) -> u32 {
-        if let Some(b) = self.record_bitrate_kbps.filter(|b| (1000..=60000).contains(b)) {
+        self.record_bitrate_kbps_for_fps(self.record_fps())
+    }
+    /// Preset bitrates are sized for up to 60 fps. Above that the
+    /// same bits spread over twice the frames would visibly soften
+    /// motion, so scale linearly past 60 (120 fps high = 40000
+    /// kbps). An explicit record_bitrate_kbps always wins verbatim.
+    pub fn record_bitrate_kbps_for_fps(&self, fps: u32) -> u32 {
+        if let Some(b) = self.record_bitrate_kbps.filter(|b| (1000..=120000).contains(b)) {
             return b;
         }
-        match self.record_quality() {
+        let base: u32 = match self.record_quality() {
             "low" => 6000,
             "balanced" => 12000,
             "ultra" => 35000,
             _ => 20000,
+        };
+        if fps > 60 {
+            base.saturating_mul(fps) / 60
+        } else {
+            base
+        }
+    }
+    /// 0 = native resolution; 1080/720 cap the recorded height
+    /// (aspect preserved, even dimensions for H.264).
+    pub fn record_max_height(&self) -> u32 {
+        match self.record_max_height {
+            Some(h @ (720 | 1080)) => h,
+            _ => 0,
+        }
+    }
+    pub fn record_encoder(&self) -> &str {
+        match self.record_encoder.as_deref() {
+            Some(e @ ("nvenc" | "vaapi" | "x264")) => e,
+            _ => "auto",
         }
     }
 }
@@ -129,6 +170,8 @@ pub fn parse_config(content: &str) -> Config {
             "record_fps" => cfg.record_fps = value.parse().ok(),
             "record_bitrate_kbps" => cfg.record_bitrate_kbps = value.parse().ok(),
             "record_quality" => cfg.record_quality = Some(value.to_string()),
+            "record_max_height" => cfg.record_max_height = value.parse().ok(),
+            "record_encoder" => cfg.record_encoder = Some(value.to_string()),
             _ => {}
         }
     }
@@ -181,6 +224,22 @@ pub fn save_bool(key: &str, value: bool) -> std::io::Result<()> {
     save_key(key, if value { "true" } else { "false" })
 }
 
+pub fn save_u32(key: &str, value: u32) -> std::io::Result<()> {
+    save_key(key, &value.to_string())
+}
+
+pub fn save_str(key: &str, value: &str) -> std::io::Result<()> {
+    // Values come from fixed choice lists; still refuse anything
+    // that could break out of the quoted TOML string.
+    if value.chars().any(|c| c == '"' || c == '\\' || c.is_control()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid config string value",
+        ));
+    }
+    save_key(key, &format!("\"{value}\""))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +285,31 @@ mod tests {
             parse_config("record_quality = low\nrecord_bitrate_kbps = 9000").record_bitrate_kbps(),
             9000
         );
+    }
+
+    #[test]
+    fn record_fps_quality_scale_encoder_choices() {
+        let cfg = parse_config("record_fps = 120\nrecord_max_height = 1080\nrecord_encoder = nvenc");
+        assert_eq!(cfg.record_fps(), 120);
+        assert_eq!(cfg.record_max_height(), 1080);
+        assert_eq!(cfg.record_encoder(), "nvenc");
+        // Defaults unchanged: 30 fps, native, auto, high 20000 kbps.
+        let cfg = parse_config("");
+        assert_eq!(cfg.record_fps(), 30);
+        assert_eq!(cfg.record_max_height(), 0);
+        assert_eq!(cfg.record_encoder(), "auto");
+        assert_eq!(cfg.record_bitrate_kbps(), 20000);
+        // Bitrate scales past 60 fps so 120 fps is not half quality.
+        assert_eq!(cfg.record_bitrate_kbps_for_fps(60), 20000);
+        assert_eq!(cfg.record_bitrate_kbps_for_fps(120), 40000);
+        // Explicit override wins verbatim at any fps.
+        let cfg = parse_config("record_bitrate_kbps = 9000");
+        assert_eq!(cfg.record_bitrate_kbps_for_fps(120), 9000);
+        // Bogus values fall back, never reach the pipeline.
+        let cfg = parse_config("record_fps = 999\nrecord_max_height = 480\nrecord_encoder = bogus");
+        assert_eq!(cfg.record_fps(), 30);
+        assert_eq!(cfg.record_max_height(), 0);
+        assert_eq!(cfg.record_encoder(), "auto");
     }
 
     #[test]

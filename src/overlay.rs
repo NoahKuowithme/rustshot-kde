@@ -142,7 +142,10 @@ pub struct OverlayApp {
     include_cursor: bool,
     record_system_audio: bool,
     record_microphone: bool,
-    record_show_capsule: bool,
+    record_fps: u32,
+    record_quality: String,
+    record_max_height: u32,
+    record_encoder: String,
     delay_secs: u32,
     mode: CaptureMode,
     pending_capture: Option<(CaptureMode, Instant, bool)>,
@@ -352,7 +355,10 @@ impl OverlayApp {
             include_cursor: false,
             record_system_audio: cfg.system_audio(),
             record_microphone: cfg.microphone(),
-            record_show_capsule: cfg.show_capsule(),
+            record_fps: cfg.record_fps(),
+            record_quality: cfg.record_quality().to_string(),
+            record_max_height: cfg.record_max_height(),
+            record_encoder: cfg.record_encoder().to_string(),
             delay_secs: 0,
             mode: CaptureMode::ActiveScreen,
             pending_capture: None,
@@ -1882,7 +1888,7 @@ impl OverlayApp {
     /// color/thickness only. Anchored by its bottom edge when `full`.
     fn options_panel(&mut self, ctx: &egui::Context, anchor: egui::Pos2, full: bool) {
         // Estimate height so the bottom-anchored variant sits above the bar.
-        let est_h = if full { 540.0 } else { 150.0 };
+        let est_h = if full { 760.0 } else { 150.0 };
         let pos = if full {
             egui::pos2(anchor.x, anchor.y - est_h)
         } else {
@@ -1924,22 +1930,110 @@ impl OverlayApp {
                                 self.record_microphone,
                             );
                         }
-                        let label = self
-                            .label("錄影時顯示膠囊", "Show capsule while recording")
-                            .to_string();
-                        if ui
-                            .checkbox(&mut self.record_show_capsule, label)
-                            .on_hover_text(self.label(
-                                "關閉時膠囊 1 秒後自動隱藏，不會被錄進去；用系統匣圖示停止",
-                                "Off: capsule auto-hides after 1s so it is not recorded; stop from the tray icon",
+                        ui.label(
+                            egui::RichText::new(self.label(
+                                "錄影膠囊預設隱藏、不會入鏡；停止用系統匣圖示或 Print 鍵（系統匣叫出膠囊後會入鏡）",
+                                "Recording capsule stays hidden and out of the recording; stop from the tray icon or Print key (showing it from the tray puts it in frame)",
                             ))
-                            .changed()
-                        {
-                            let _ = crate::config::save_bool(
-                                "record_show_capsule",
-                                self.record_show_capsule,
+                            .color(DIM_TEXT)
+                            .size(12.0),
+                        );
+                        // Recording fps / quality / resolution / encoder.
+                        // Persisted to config.toml; the detached record
+                        // process reads them at start.
+                        ui.horizontal(|ui| {
+                            ui.label(self.label("錄影 FPS", "Recording FPS"));
+                            for fps in crate::config::RECORD_FPS_CHOICES {
+                                if ui
+                                    .selectable_label(self.record_fps == fps, fps.to_string())
+                                    .clicked()
+                                {
+                                    self.record_fps = fps;
+                                    let _ = crate::config::save_u32("record_fps", fps);
+                                }
+                            }
+                        });
+                        if self.record_fps > 60 {
+                            ui.label(
+                                egui::RichText::new(self.label(
+                                    "120fps 需螢幕更新率、compositor 與編碼器都跟得上；螢幕 60Hz 時實際就是 60fps",
+                                    "120 fps needs display refresh, compositor and encoder to sustain it; a 60 Hz display records 60 fps",
+                                ))
+                                .color(DIM_TEXT)
+                                .size(12.0),
                             );
                         }
+                        ui.horizontal(|ui| {
+                            ui.label(self.label("錄影畫質", "Quality"));
+                            for (q, zh, en, kbps) in [
+                                ("low", "低", "Low", 6000),
+                                ("balanced", "均衡", "Balanced", 12000),
+                                ("high", "高", "High", 20000),
+                                ("ultra", "極致", "Ultra", 35000),
+                            ] {
+                                let eff = if self.record_fps > 60 {
+                                    kbps * self.record_fps / 60
+                                } else {
+                                    kbps
+                                };
+                                let text = format!("{} {}k", self.label(zh, en), eff / 1000);
+                                if ui
+                                    .selectable_label(self.record_quality == q, text)
+                                    .clicked()
+                                {
+                                    self.record_quality = q.to_string();
+                                    let _ = crate::config::save_str("record_quality", q);
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(self.label("錄影解析度", "Resolution"));
+                            for (h, zh, en) in [
+                                (0, "原生", "Native"),
+                                (1080, "1080p", "1080p"),
+                                (720, "720p", "720p"),
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        self.record_max_height == h,
+                                        self.label(zh, en),
+                                    )
+                                    .clicked()
+                                {
+                                    self.record_max_height = h;
+                                    let _ =
+                                        crate::config::save_u32("record_max_height", h);
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(self.label("編碼器", "Encoder"));
+                            for (e, zh, en) in [
+                                ("auto", "自動", "Auto"),
+                                ("nvenc", "NVENC", "NVENC"),
+                                ("vaapi", "VAAPI", "VAAPI"),
+                                ("x264", "x264", "x264"),
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        self.record_encoder == e,
+                                        self.label(zh, en),
+                                    )
+                                    .clicked()
+                                {
+                                    self.record_encoder = e.to_string();
+                                    let _ = crate::config::save_str("record_encoder", e);
+                                }
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(self.label(
+                                "自動：有 NVIDIA 顯卡用 NVENC，否則 VAAPI，再退 x264；選的不可用會自動退回",
+                                "Auto: NVENC when an NVIDIA GPU is present, else VAAPI, then x264; unavailable choices fall back",
+                            ))
+                            .color(DIM_TEXT)
+                            .size(12.0),
+                        );
                         ui.horizontal(|ui| {
                             ui.label(self.label("延遲（秒）", "Delay (s)"));
                             ui.add(egui::Slider::new(&mut self.delay_secs, 0..=10));
@@ -2888,7 +2982,11 @@ impl eframe::App for OverlayApp {
                 (
                     i.key_pressed(egui::Key::Escape),
                     i.key_pressed(egui::Key::Enter),
-                    i.modifiers.ctrl && i.key_pressed(egui::Key::C),
+                    // egui-winit translates Ctrl+C into Event::Copy
+                    // and may not deliver Key::C at all; accept both
+                    // so Ctrl+C copies exactly like the Copy button.
+                    (i.modifiers.ctrl && i.key_pressed(egui::Key::C))
+                        || i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
                     i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::S),
                     i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::S),
                     i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
@@ -2912,6 +3010,20 @@ impl eframe::App for OverlayApp {
             }
             if redo_key {
                 self.annotations.redo();
+            }
+            if ctrl_c && self.ocr_result.is_some() {
+                // OCR panel open: Ctrl+C copies the extracted text,
+                // same as its copy button.
+                if let Some(text) = self.ocr_result.clone() {
+                    match clipboard::copy_text(&text) {
+                        Ok(()) => self.set_status(
+                            self.label("已複製辨識文字", "OCR text copied"),
+                            false,
+                        ),
+                        Err(e) => self.set_status(e.to_string(), true),
+                    }
+                }
+                return;
             }
             if enter || ctrl_c {
                 self.do_copy(ctx);

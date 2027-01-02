@@ -58,20 +58,27 @@ GPL-3.0-or-later（見 `LICENSE`）。
   錄麥克風／錄影時顯示膠囊三個 toggle 持久化到 config.toml、延遲
   秒數、儲存／錄影資料夾、版本與檢查更新、標註顏色／粗細）。
 - 螢幕錄影（**可錄聲音**）：經 xdg-desktop-portal ScreenCast 彈出
-  KDE 來源選擇器，PipeWire 串流交系統 GStreamer 編碼，幀率上限
-  60、游標嵌入畫面。系統聲音（pulsesrc 錄預設輸出 sink 的
+  KDE 來源選擇器，PipeWire 串流交系統 GStreamer 編碼，幀率可在選項選 30/60/120、游標嵌入畫面。系統聲音（pulsesrc 錄預設輸出 sink 的
   monitor）預設開、麥克風預設關，選項面板 toggle 持久化到
   `~/.config/rustshot/config.toml`，CLI `record --no-audio`／
   `--mic` 可覆寫；雙路都開以 audiomixer 混音，MP4 用 AAC
   （avenc_aac 優先）、WebM 用 Opus。缺音訊元件（pactl／pulsesrc／
   編碼器）時誠實降級無聲並在膠囊／終端／通知說明原因，不讓錄影
   失敗；`rustshot check` 逐項診斷音訊。編碼器依可用性自動選：
-  vaapih264enc／x264enc／openh264enc（MP4）→ vp9enc／vp8enc（WebM）。
+  nvh264enc（有 NVIDIA 顯卡時自動優先，專用編碼區塊）／
+  vaapih264enc／x264enc／openh264enc（MP4）→ vp9enc／vp8enc（WebM）；
+  硬體編碼器啟動失敗會自動降級續錄。120fps 需螢幕更新率、
+  compositor 與編碼器都跟得上（螢幕 60Hz 實際就是 60fps）；
+  管線以 max-framerate 向 compositor 請求節流，不再接收每個
+  更新幀再丟棄（高更新率螢幕錄影卡頓主因）。
   浮動控制膠囊（紅點、計時、停止／隱藏按鈕、完整存檔路徑）
-  **預設錄影開始 1 秒後自動隱藏**，不會被錄進去；用系統匣圖示
+  **預設完全不顯示**，不會被錄進去（Wayland 全螢幕擷取沒有
+  單一視窗排除，隱藏是唯一誠實做法；系統匣叫出後會入鏡，
+  選單有標示）；用系統匣圖示
   停止（左鍵停止、右鍵選單停止／開啟存檔資料夾／顯示控制膠囊，
-  錄影結束圖示消失），或選項 toggle／`record --capsule` 保持
-  膠囊顯示。注意系統匣圖示本身是面板的一部分，全螢幕錄影仍會
+  錄影結束圖示消失），或明確 `record --capsule` 顯示膠囊
+  （會入鏡）。截圖模式 Ctrl+C 直接複製選區（含標註），
+  與複製鍵相同；OCR 面板開啟時 Ctrl+C 複製辨識文字。注意系統匣圖示本身是面板的一部分，全螢幕錄影仍會
   錄到它；視窗錄影本來就不含膠囊。停止走 SIGINT（gst-launch -e 送 EOS 正確收尾
   mp4）→ 3 秒未退出 SIGTERM → 5 秒 SIGKILL 升級，膠囊、系統匣、
   關閉膠囊、`rustshot record --stop` 都同一路徑；被強制停止會
@@ -175,7 +182,7 @@ rustshot 用 Plasma 的標準方式註冊全域快捷鍵：desktop 檔宣告
 所以系統設定 → 快捷鍵搜「rustshot」就找得到，可直接改綁：
 
 - `Print` — 框選截圖（overlay）；**錄影中按 Print 停止錄影**（不跳 overlay）
-- 錄影品質：config `record_quality = "high"`（low 6000／balanced 12000／high 20000 預設／ultra 35000 kbps；`record_bitrate_kbps` 可覆寫）。VAAPI VBR、原生解析度、2 秒 GOP
+- 錄影品質：選項面板或 config `record_quality = "high"`（low 6000／balanced 12000／high 20000 預設／ultra 35000 kbps，120fps 自動加倍；`record_bitrate_kbps` 可覆寫）、`record_fps = 30|60|120`、`record_max_height = 0|1080|720`、`record_encoder = "auto"|"nvenc"|"vaapi"|"x264"`；CLI `--fps/--quality/--max-height/--encoder` 可覆寫。VBR、2 秒 GOP
 - `Shift+Print` — 全螢幕截圖
 - `Meta+Shift+R` — 螢幕錄影
 

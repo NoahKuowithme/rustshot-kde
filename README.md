@@ -70,7 +70,7 @@ Project license: GPL-3.0-or-later (see `LICENSE`).
   folders, version + check for updates, annotation color/thickness).
 - Screen recording **with audio**: the xdg-desktop-portal
   ScreenCast picker selects the source, PipeWire feeds a system
-  GStreamer pipeline, frame rate capped at 60, cursor embedded.
+  GStreamer pipeline, frame rate selectable 30/60/120 in options, cursor embedded.
   System sound (default sink monitor via pulsesrc) is on by default,
   microphone off; both can be toggled in the options panel
   (persisted to `~/.config/rustshot/config.toml`) or overridden with
@@ -202,7 +202,7 @@ for the tarball), so it appears in System Settings → Shortcuts —
 search "rustshot" to rebind:
 
 - `Print` — region screenshot (overlay); **while recording, Print stops the recording** (no overlay)
-- Recording quality: `record_quality = "high"` in config (low 6000 / balanced 12000 / high 20000 default / ultra 35000 kbps; `record_bitrate_kbps` overrides). VAAPI VBR, native resolution, 2s GOP
+- Recording quality: options panel or `record_quality = "high"` in config (low 6000 / balanced 12000 / high 20000 default / ultra 35000 kbps, doubled at 120 fps; `record_bitrate_kbps` overrides), `record_fps = 30|60|120`, `record_max_height = 0|1080|720`, `record_encoder = "auto"|"nvenc"|"vaapi"|"x264"`; CLI `--fps/--quality/--max-height/--encoder` override. 120 fps needs display refresh, compositor and encoder to sustain it (a 60 Hz display records 60 fps); the pipeline requests pacing via max-framerate instead of receiving every refresh and dropping frames. Ctrl+C copies the selection (with annotations) like the Copy button. The recording capsule is hidden by default and never enters the recording (Wayland monitor capture has no per-window exclusion; showing it from the tray puts it in frame). VBR, 2s GOP
 - `Shift+Print` — full screen screenshot
 - `Meta+Shift+R` — screen recording
 

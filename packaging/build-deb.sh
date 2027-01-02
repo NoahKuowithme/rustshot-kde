@@ -90,7 +90,7 @@ Priority: optional
 Architecture: amd64
 Maintainer: rustshot contributors
 Depends: libc6, libgcc-s1, gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, wl-clipboard, curl, ca-certificates
-Recommends: tesseract-ocr, tesseract-ocr-chi-tra, gstreamer1.0-vaapi | gstreamer1.0-plugins-ugly, gstreamer1.0-pulseaudio, pulseaudio-utils, gstreamer1.0-libav
+Recommends: tesseract-ocr, tesseract-ocr-chi-tra, gstreamer1.0-plugins-bad, gstreamer1.0-vaapi | gstreamer1.0-plugins-ugly, gstreamer1.0-pulseaudio, pulseaudio-utils, gstreamer1.0-libav
 Description: Screenshot and screen recording tool for KDE Plasma Wayland
  Clean-room Rust screenshot and screen recording tool (unofficial).
  Region selection with in-place annotation, copy/save/OCR, and screen

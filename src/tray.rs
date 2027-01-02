@@ -204,7 +204,7 @@ pub fn menu_layout() -> (u32, MenuLayout) {
             vec![
                 menu_item(MENU_STOP_ID, "停止錄影"),
                 menu_item(MENU_OPEN_FOLDER_ID, "開啟存檔資料夾"),
-                menu_item(MENU_SHOW_CAPSULE_ID, "顯示控制膠囊"),
+                menu_item(MENU_SHOW_CAPSULE_ID, "顯示控制膠囊（會被錄進去）"),
             ],
         ),
     )

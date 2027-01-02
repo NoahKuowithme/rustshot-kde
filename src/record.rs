@@ -48,6 +48,7 @@ pub const SOURCE_WINDOW: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoder {
+    NvH264,
     VaapiH264,
     X264,
     OpenH264,
@@ -58,6 +59,7 @@ pub enum Encoder {
 impl Encoder {
     pub fn element(self) -> &'static str {
         match self {
+            Encoder::NvH264 => "nvh264enc",
             Encoder::VaapiH264 => "vaapih264enc",
             Encoder::X264 => "x264enc",
             Encoder::OpenH264 => "openh264enc",
@@ -67,13 +69,14 @@ impl Encoder {
     }
     pub fn extension(self) -> &'static str {
         match self {
-            Encoder::VaapiH264 | Encoder::X264 | Encoder::OpenH264 => "mp4",
+            Encoder::NvH264 | Encoder::VaapiH264 | Encoder::X264 | Encoder::OpenH264 => "mp4",
             Encoder::Vp9 | Encoder::Vp8 => "webm",
         }
     }
     /// Elements that must exist for this encoder choice to work.
     fn required_elements(self) -> &'static [&'static str] {
         match self {
+            Encoder::NvH264 => &["nvh264enc", "h264parse", "mp4mux"],
             Encoder::VaapiH264 => &["vaapipostproc", "vaapih264enc", "h264parse", "mp4mux"],
             Encoder::X264 => &["x264enc", "h264parse", "mp4mux"],
             Encoder::OpenH264 => &["openh264enc", "h264parse", "mp4mux"],
@@ -83,8 +86,27 @@ impl Encoder {
     }
     /// Video encoder segment (ends at the parser; the caller links
     /// it into the named muxer so an audio branch can join too).
-    fn video_segment(self, bitrate_kbps: u32, fps: u32, quality: &str) -> Vec<String> {
+    fn video_segment(self, bitrate_kbps: u32, fps: u32, quality: &str, target: Option<(u32, u32)>) -> Vec<String> {
+        // Downscale target (even dims) or native. VAAPI scales on
+        // the GPU inside vaapipostproc; NVENC/x264 get a videoscale
+        // in the caller before colour conversion.
+        let scale_w = target.map(|t| t.0.to_string()).unwrap_or_default();
+        let scale_h = target.map(|t| t.1.to_string()).unwrap_or_default();
+        let vaapi_scale: Vec<String> = match target {
+            Some(_) => vec![format!("width={scale_w}"), format!("height={scale_h}")],
+            None => Vec::new(),
+        };
         let parts: &[&str] = match self {
+            Encoder::NvH264 => &[
+                "nvh264enc",
+                "preset=low-latency-hq",
+                "rc-mode=vbr",
+                "bitrate={bitrate_bps}",
+                "gop-size={gop}",
+                "bframes=0",
+                "!",
+                "h264parse",
+            ],
             Encoder::VaapiH264 => &[
                 "vaapipostproc",
                 "format=nv12",
@@ -93,6 +115,11 @@ impl Encoder {
                 "rate-control=vbr",
                 "bitrate={bitrate_kbps}",
                 "keyframe-period={gop}",
+                // No B-frame reorder delay / extra reference
+                // surfaces: encoder output tracks capture instead
+                // of lagging it and holding PipeWire buffers.
+                "max-bframes=0",
+                "refs=1",
                 "!",
                 "h264parse",
             ],
@@ -145,7 +172,7 @@ impl Encoder {
             "ultra" => "faster",
             _ => "veryfast",
         };
-        parts
+        let mut out: Vec<String> = parts
             .iter()
             .map(|s| {
                 s.replace("{bitrate_kbps}", &bitrate_kbps.to_string())
@@ -153,13 +180,21 @@ impl Encoder {
                     .replace("{gop}", &gop.to_string())
                     .replace("{x264_preset}", x264_preset)
             })
-            .collect()
+            .collect();
+        if self == Encoder::VaapiH264 && !vaapi_scale.is_empty() {
+            // vaapipostproc format=nv12 width=W height=H (GPU scale)
+            let pos = out.iter().position(|a| a == "format=nv12").map(|i| i + 1).unwrap_or(1);
+            for (i, prop) in vaapi_scale.into_iter().enumerate() {
+                out.insert(pos + i, prop);
+            }
+        }
+        out
     }
     /// Named muxer segment, defined first in the pipeline so the
     /// video (and optional audio) branches can link into `mux.`.
     fn mux_segment(self) -> Vec<String> {
         let parts: &[&str] = match self {
-            Encoder::VaapiH264 | Encoder::X264 | Encoder::OpenH264 => {
+            Encoder::NvH264 | Encoder::VaapiH264 | Encoder::X264 | Encoder::OpenH264 => {
                 &["mp4mux", "name=mux", "fragment-duration=1000"]
             }
             Encoder::Vp9 | Encoder::Vp8 => &["webmmux", "name=mux"],
@@ -230,8 +265,21 @@ fn audio_source_chain(device: &str) -> Vec<String> {
     ]
 }
 
+/// Downscale target for a height cap: aspect preserved, even
+/// dimensions (H.264), never upscale. None = native / unknown size.
+pub fn scaled_dims(stream: Option<(u32, u32)>, max_height: u32) -> Option<(u32, u32)> {
+    let (w, h) = stream?;
+    if max_height == 0 || h <= max_height || w == 0 || h == 0 {
+        return None;
+    }
+    let tw = (w as u64 * max_height as u64 / h as u64) as u32;
+    Some((tw & !1, max_height & !1))
+}
+
 /// Full gst-launch argv (without the program name) for one stream.
-/// Frame rate is capped at 60 via videorate; the cursor is embedded
+/// Frame rate is requested from the compositor itself (source
+/// caps max-framerate, see below) and capped again by videorate;
+/// the cursor is embedded
 /// by the portal stream itself (cursor_mode=2). The named muxer is
 /// defined first so video and audio branches link into `mux.`;
 /// two audio devices mix through a named audiomixer.
@@ -244,6 +292,21 @@ pub fn pipeline_args(
     fps: u32,
     bitrate_kbps: u32,
     quality: &str,
+) -> Vec<String> {
+    pipeline_args_scaled(encoder, fd, node_id, output, audio, fps, bitrate_kbps, quality, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipeline_args_scaled(
+    encoder: Encoder,
+    fd: i32,
+    node_id: u32,
+    output: &std::path::Path,
+    audio: &AudioPlan,
+    fps: u32,
+    bitrate_kbps: u32,
+    quality: &str,
+    target: Option<(u32, u32)>,
 ) -> Vec<String> {
     // -e/--eos-on-shutdown is REQUIRED: without it SIGINT stops the
     // pipeline without EOS and mp4mux never writes the moov atom,
@@ -283,6 +346,21 @@ pub fn pipeline_args(
         "keepalive-time=1000".into(),
         "resend-last=true".into(),
         "always-copy=false".into(),
+        // Bound PipeWire-side queueing: when the encoder falls
+        // behind, frames drop at the source instead of holding
+        // compositor buffers hostage (visible as game stutter).
+        "max-buffers=4".into(),
+        "!".into(),
+        // THE anti-stutter fix: ask the compositor to pace the
+        // screencast at the recording fps. Without max-framerate
+        // in the source caps, KWin advertises framerate=0/1 with
+        // max = display refresh (e.g. 180 Hz) and renders/copies
+        // EVERY refresh into the stream; videorate then drops
+        // most of them after the copy already cost GPU/CPU time.
+        // The bare second structure keeps slower/non-honouring
+        // sources negotiable (a range would fixate at its minimum).
+        "capsfilter".into(),
+        format!("caps=video/x-raw,max-framerate={fps}/1;video/x-raw"),
         "!".into(),
         "videorate".into(),
         "drop-only=true".into(),
@@ -290,8 +368,14 @@ pub fn pipeline_args(
         format!("video/x-raw,framerate={fps}/1"),
         "!".into(),
         "queue".into(),
+        // Drop oldest, never block the source. max-size-bytes/time
+        // MUST be 0: the defaults (10 MiB / 2 s) are below ONE
+        // 1440p BGRx frame (~14.7 MiB), so the queue was
+        // permanently "full" and dropped/blocked unpredictably.
         "leaky=downstream".into(),
         "max-size-buffers=3".into(),
+        "max-size-bytes=0".into(),
+        "max-size-time=0".into(),
         "!".into(),
     ]);
     // VAAPI uploads raw frames itself (vaapipostproc); a CPU
@@ -299,9 +383,28 @@ pub fn pipeline_args(
     // steals cores from the game for nothing. Software encoders
     // still need the convert to I420.
     if encoder != Encoder::VaapiH264 {
-        args.extend(["videoconvert".into(), "!".into(), "queue".into(), "!".into()]);
+        if let Some((tw, th)) = target {
+            // Scale before colour conversion so videoconvert runs
+            // on the smaller frame. (CPU scale; VAAPI scales on GPU.)
+            args.extend([
+                "videoscale".into(),
+                "!".into(),
+                format!("video/x-raw,width={tw},height={th}"),
+                "!".into(),
+            ]);
+        }
+        args.extend([
+            "videoconvert".into(),
+            "!".into(),
+            "queue".into(),
+            "leaky=downstream".into(),
+            "max-size-buffers=3".into(),
+            "max-size-bytes=0".into(),
+            "max-size-time=0".into(),
+            "!".into(),
+        ]);
     }
-    args.extend(encoder.video_segment(bitrate_kbps, fps, quality));
+    args.extend(encoder.video_segment(bitrate_kbps, fps, quality, target));
     // Bounded, non-leaky: encoded frames waiting on a stalled
     // mux/filesink apply backpressure instead of growing RAM
     // without limit (was max-size-*=0 = unlimited). Dropping
@@ -432,10 +535,57 @@ impl RecordAvailability {
     }
 }
 
-/// Probe gst-launch/pipewiresrc/encoders. Encoder preference:
-/// vaapih264enc (hardware) > x264enc > openh264enc (MP4) >
-/// vp9enc > vp8enc (WebM).
+/// True when an NVIDIA GPU device node exists. nvh264enc can be
+/// installed (plugins-bad) on machines with no NVIDIA GPU, where
+/// it only fails at pipeline start; never prefer it blindly.
+pub fn nvidia_gpu_present() -> bool {
+    std::path::Path::new("/dev/nvidiactl").exists()
+        || std::path::Path::new("/proc/driver/nvidia/version").exists()
+}
+
+/// All encoders whose elements exist, in auto preference order:
+/// NVENC (dedicated encoder block on the gaming GPU; only when an
+/// NVIDIA device is actually present) > VAAPI > x264 > openh264 >
+/// vp9 > vp8.
+pub fn available_encoders() -> Vec<Encoder> {
+    let mut order = Vec::new();
+    if nvidia_gpu_present() {
+        order.push(Encoder::NvH264);
+    }
+    order.extend([
+        Encoder::VaapiH264,
+        Encoder::X264,
+        Encoder::OpenH264,
+        Encoder::Vp9,
+        Encoder::Vp8,
+    ]);
+    order
+        .into_iter()
+        .filter(|enc| enc.required_elements().iter().all(|e| gst_element_available(e)))
+        .collect()
+}
+
+/// Pick the encoder for a preference name (auto|nvenc|vaapi|x264).
+/// A named preference that is unavailable falls back to auto order
+/// rather than failing the recording.
+pub fn pick_encoder(pref: &str, available: &[Encoder]) -> Option<Encoder> {
+    let wanted = match pref {
+        "nvenc" => Some(Encoder::NvH264),
+        "vaapi" => Some(Encoder::VaapiH264),
+        "x264" => Some(Encoder::X264),
+        _ => None,
+    };
+    wanted
+        .filter(|w| available.contains(w))
+        .or_else(|| available.first().copied())
+}
+
+/// Probe gst-launch/pipewiresrc/encoders (auto preference).
 pub fn detect_availability() -> RecordAvailability {
+    detect_availability_pref("auto")
+}
+
+pub fn detect_availability_pref(pref: &str) -> RecordAvailability {
     let gst_launch = command_available("gst-launch-1.0");
     let mut missing = Vec::new();
     if !gst_launch {
@@ -456,22 +606,10 @@ pub fn detect_availability() -> RecordAvailability {
             missing.push(format!("{element}（gstreamer1.0-plugins-base）"));
         }
     }
-    let encoder = [
-        Encoder::VaapiH264,
-        Encoder::X264,
-        Encoder::OpenH264,
-        Encoder::Vp9,
-        Encoder::Vp8,
-    ]
-    .into_iter()
-    .find(|enc| {
-        enc.required_elements()
-            .iter()
-            .all(|e| gst_element_available(e))
-    });
+    let encoder = pick_encoder(pref, &available_encoders());
     if encoder.is_none() {
         missing.push(
-            "可用的影像編碼器（vaapih264enc/x264enc/openh264enc/vp9enc/vp8enc，\
+            "可用的影像編碼器（nvh264enc/vaapih264enc/x264enc/openh264enc/vp9enc/vp8enc，\
              見 gstreamer1.0-plugins-good / -bad / -ugly / vaapi）"
                 .to_string(),
         );
@@ -669,12 +807,27 @@ pub fn segment_output(base: &Path, part: u32) -> PathBuf {
 /// suspect for killing the whole pipeline), then software x264
 /// silent (VAAPI renegotiation is the next suspect).
 pub fn restart_plans(encoder: Encoder, audio: &AudioPlan, x264_available: bool) -> Vec<(Encoder, AudioPlan)> {
+    let fallbacks: &[Encoder] = if x264_available { &[Encoder::X264] } else { &[] };
+    restart_plans_with(encoder, audio, fallbacks)
+}
+
+/// Degradation ladder: full plan -> silent same encoder -> each
+/// fallback encoder silent. A hardware encoder that exists but
+/// fails at runtime (NVENC without a usable CUDA context, VAAPI
+/// renegotiation) must not end the recording.
+pub fn restart_plans_with(
+    encoder: Encoder,
+    audio: &AudioPlan,
+    fallbacks: &[Encoder],
+) -> Vec<(Encoder, AudioPlan)> {
     let mut plans = vec![(encoder, audio.clone())];
     if audio.has_audio() {
         plans.push((encoder, AudioPlan::silent()));
     }
-    if encoder == Encoder::VaapiH264 && x264_available {
-        plans.push((Encoder::X264, AudioPlan::silent()));
+    for fb in fallbacks {
+        if *fb != encoder && fb.is_mp4() == encoder.is_mp4() {
+            plans.push((*fb, AudioPlan::silent()));
+        }
     }
     plans
 }
@@ -924,6 +1077,7 @@ struct PortalSession {
     session_handle: String,
     node_id: u32,
     fd: OwnedFd,
+    stream_size: Option<(u32, u32)>,
 }
 
 fn unique_token(tag: &str) -> String {
@@ -1126,6 +1280,13 @@ fn open_portal_session(types: u32) -> Result<PortalSession, String> {
         .first()
         .map(|(id, _)| *id)
         .ok_or("portal 沒有回傳任何串流")?;
+    // Stream size (logical pixels) for the downscale cap; absent
+    // on some backends, then recording stays native.
+    let stream_size = streams.first().and_then(|(_, props)| {
+        let v = props.get("size")?.clone();
+        let (w, h): (i32, i32) = v.try_into().ok()?;
+        (w > 0 && h > 0).then_some((w as u32, h as u32))
+    });
 
     // OpenPipeWireRemote: direct reply with the fd.
     let empty: HashMap<&str, Value> = HashMap::new();
@@ -1148,6 +1309,7 @@ fn open_portal_session(types: u32) -> Result<PortalSession, String> {
         session_handle,
         node_id,
         fd,
+        stream_size,
     })
 }
 
@@ -1459,6 +1621,10 @@ pub struct RecordOptions {
     pub bitrate_kbps: u32,
     /// Quality preset name (low|balanced|high|ultra).
     pub quality: &'static str,
+    /// 0 = native; 1080/720 = recorded-height cap.
+    pub max_height: u32,
+    /// Encoder preference: auto|nvenc|vaapi|x264.
+    pub encoder_pref: &'static str,
 }
 
 /// Record one portal-selected source until stopped (capsule button,
@@ -1478,6 +1644,7 @@ fn spawn_gst(
     fps: u32,
     bitrate_kbps: u32,
     quality: &str,
+    target: Option<(u32, u32)>,
 ) -> Result<std::process::Child, String> {
     use std::io::Write;
     let mut log = std::fs::OpenOptions::new()
@@ -1487,14 +1654,14 @@ fn spawn_gst(
         .map_err(|e| format!("無法開啟錄影 log {}：{e}", log_path.display()))?;
     let _ = writeln!(
         log,
-        "=== rustshot record part={part} encoder={} fps={fps} bitrate_kbps={bitrate_kbps} quality={quality} audio={:?} output={} unix={} ===",
+        "=== rustshot record part={part} encoder={} fps={fps} bitrate_kbps={bitrate_kbps} quality={quality} target={target:?} audio={:?} output={} unix={} ===",
         encoder.element(),
         audio.devices,
         output.display(),
         crate::update::now_unix()
     );
     let log_err = log.try_clone().map_err(|e| e.to_string())?;
-    let args = pipeline_args(encoder, fd, node_id, output, audio, fps, bitrate_kbps, quality);
+    let args = pipeline_args_scaled(encoder, fd, node_id, output, audio, fps, bitrate_kbps, quality, target);
     let mut cmd = std::process::Command::new("gst-launch-1.0");
     // Encoding must yield to the game: nice +10 in the child.
     unsafe {
@@ -1524,7 +1691,7 @@ fn spawn_gst(
 
 pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
     let types = opts.types;
-    let availability = detect_availability();
+    let availability = detect_availability_pref(opts.encoder_pref);
     if !availability.usable() {
         return Err(format!(
             "錄影缺少必要元件：{}。請安裝後再試（deb 版會自動拉入相依套件）。",
@@ -1573,12 +1740,16 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&log_dir)
         .map_err(|e| format!("無法建立 log 目錄 {}：{e}", log_dir.display()))?;
     let log_path = record_log_path(started_unix);
-    let x264_available = Encoder::X264
-        .required_elements()
-        .iter()
-        .all(|e| gst_element_available(e));
-    let plans = restart_plans(encoder, &audio_plan, x264_available);
-    let child = spawn_gst(encoder, raw_fd, session.node_id, &output, &audio_plan, &log_path, 1, opts.fps, opts.bitrate_kbps, opts.quality)?;
+    let fallbacks = available_encoders();
+    let plans = restart_plans_with(encoder, &audio_plan, &fallbacks);
+    let target = scaled_dims(session.stream_size, opts.max_height);
+    if opts.fps > 60 {
+        eprintln!(
+            "rustshot: 錄影 {} fps 已向 compositor 請求（max-framerate）；實際幀率上限取決於螢幕更新率、compositor 與編碼器，螢幕只有 60Hz 時檔案就是 60fps。",
+            opts.fps
+        );
+    }
+    let child = spawn_gst(encoder, raw_fd, session.node_id, &output, &audio_plan, &log_path, 1, opts.fps, opts.bitrate_kbps, opts.quality, target)?;
     let gst_pid = child.id();
     let stop = std::sync::Arc::new(StopControl::new());
     let current_pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(gst_pid));
@@ -1633,7 +1804,7 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
                 if stop.requested() {
                     break code;
                 }
-                match spawn_gst(*enc, raw_fd, node_id, &seg, audio, &log_path, part, fps, bitrate_kbps, quality) {
+                match spawn_gst(*enc, raw_fd, node_id, &seg, audio, &log_path, part, fps, bitrate_kbps, quality, target) {
                     Ok(next) => {
                         current_pid.store(next.id(), std::sync::atomic::Ordering::SeqCst);
                         if let Ok(mut list) = outputs.lock() {
@@ -1730,8 +1901,12 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
             .with_transparent(true)
             .with_always_on_top()
             .with_resizable(false)
-            // Never steal focus from the game: start inactive, and
-            // hidden entirely unless the user asked for the capsule.
+            // Never steal focus from the game, and never enter the
+            // recording: Wayland monitor capture (portal/PipeWire)
+            // has NO per-window exclusion, so the only honest way
+            // to keep the capsule out of the file is to not show
+            // it. Only an explicit --capsule shows it (and then it
+            // IS recorded; the tray menu says so too).
             .with_active(false)
             .with_visible(opts.show_capsule),
         ..Default::default()
@@ -1741,11 +1916,8 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
     let watch_active = active.clone();
     let app_stop = stop.clone();
     let app_capsule = capsule.clone();
-    let hide_at = if opts.show_capsule {
-        None
-    } else {
-        Some(started + Duration::from_secs(1))
-    };
+    // No auto-show/auto-hide dance: hidden from the first frame.
+    let hide_at: Option<Instant> = None;
     let window_result = eframe::run_native(
         "rustshot",
         options,
@@ -1784,7 +1956,7 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
                 audio_note,
                 capsule: app_capsule,
                 visible: opts.show_capsule,
-                hide_at: if opts.show_capsule { None } else { hide_at },
+                hide_at,
             }))
         }),
     );
@@ -1986,6 +2158,70 @@ mod tests {
         assert!(!plans[1].1.has_audio());
         assert_eq!(plans[2].0, Encoder::X264);
         assert_eq!(restart_plans(Encoder::X264, &AudioPlan::silent(), true).len(), 1);
+    }
+
+    #[test]
+    fn source_caps_request_max_framerate_and_queues_never_block() {
+        let out = PathBuf::from("/tmp/out.mp4");
+        for fps in [30, 60, 120] {
+            let args = pipeline_args(Encoder::VaapiH264, 7, 42, &out, &AudioPlan::silent(), fps, 20000, "high");
+            // Compositor pacing request + bare fallback structure.
+            assert!(
+                args.contains(&format!("caps=video/x-raw,max-framerate={fps}/1;video/x-raw")),
+                "{args:?}"
+            );
+            assert!(args.contains(&format!("video/x-raw,framerate={fps}/1")));
+            // Raw queue must not use the 10MiB default byte cap
+            // (below one 1440p frame) and must drop, not block.
+            assert!(args.contains(&"max-size-bytes=0".to_string()));
+            assert!(args.contains(&"leaky=downstream".to_string()));
+            assert!(args.contains(&"max-buffers=4".to_string()));
+        }
+        // 120 fps GOP stays 2 seconds.
+        let args = pipeline_args(Encoder::VaapiH264, 7, 42, &out, &AudioPlan::silent(), 120, 40000, "high");
+        assert!(args.contains(&"keyframe-period=240".to_string()));
+        assert!(args.contains(&"max-bframes=0".to_string()));
+    }
+
+    #[test]
+    fn nvenc_segment_and_encoder_pick() {
+        let out = PathBuf::from("/tmp/out.mp4");
+        let args = pipeline_args(Encoder::NvH264, 7, 42, &out, &AudioPlan::silent(), 120, 40000, "high");
+        assert!(args.contains(&"nvh264enc".to_string()));
+        assert!(args.contains(&"bitrate=40000000".to_string()));
+        assert!(args.contains(&"gop-size=240".to_string()));
+        assert_eq!(Encoder::NvH264.extension(), "mp4");
+        let avail = vec![Encoder::NvH264, Encoder::VaapiH264, Encoder::X264];
+        assert_eq!(pick_encoder("auto", &avail), Some(Encoder::NvH264));
+        assert_eq!(pick_encoder("vaapi", &avail), Some(Encoder::VaapiH264));
+        assert_eq!(pick_encoder("x264", &avail), Some(Encoder::X264));
+        // Unavailable preference falls back instead of failing.
+        assert_eq!(pick_encoder("nvenc", &[Encoder::X264]), Some(Encoder::X264));
+        assert_eq!(pick_encoder("auto", &[]), None);
+        // Ladder: full -> silent -> fallback encoders silent.
+        let audio = AudioPlan { devices: vec!["sink.monitor".into()], encoder_element: "avenc_aac", parser_element: "aacparse" };
+        let plans = restart_plans_with(Encoder::NvH264, &audio, &avail);
+        assert_eq!(plans.len(), 4);
+        assert_eq!(plans[2].0, Encoder::VaapiH264);
+        assert_eq!(plans[3].0, Encoder::X264);
+    }
+
+    #[test]
+    fn downscale_dims_even_and_never_upscale() {
+        assert_eq!(scaled_dims(Some((2560, 1440)), 1080), Some((1920, 1080)));
+        assert_eq!(scaled_dims(Some((2560, 1440)), 720), Some((1280, 720)));
+        assert_eq!(scaled_dims(Some((1920, 1080)), 1080), None);
+        assert_eq!(scaled_dims(Some((2560, 1440)), 0), None);
+        assert_eq!(scaled_dims(None, 720), None);
+        // VAAPI scales on GPU via vaapipostproc props, no videoscale.
+        let out = PathBuf::from("/tmp/out.mp4");
+        let args = pipeline_args_scaled(Encoder::VaapiH264, 7, 42, &out, &AudioPlan::silent(), 60, 20000, "high", Some((1920, 1080)));
+        assert!(args.contains(&"width=1920".to_string()), "{args:?}");
+        assert!(args.contains(&"height=1080".to_string()));
+        assert!(!args.contains(&"videoscale".to_string()));
+        let args = pipeline_args_scaled(Encoder::X264, 7, 42, &out, &AudioPlan::silent(), 60, 20000, "high", Some((1920, 1080)));
+        assert!(args.contains(&"videoscale".to_string()));
+        assert!(args.contains(&"video/x-raw,width=1920,height=1080".to_string()));
     }
 
     #[test]

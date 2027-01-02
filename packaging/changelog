@@ -1,3 +1,29 @@
+rustshot (0.3.13) unstable; urgency=medium
+
+  * Recording fps/quality settings + anti-stutter pipeline:
+    - Options panel: FPS 30/60/120, quality low/balanced/high/
+      ultra (bitrate doubles at 120 fps), resolution native/
+      1080p/720p, encoder auto/NVENC/VAAPI/x264, all persisted.
+      CLI --fps/--quality/--max-height/--encoder overrides.
+    - Source caps now request max-framerate=<fps> from the
+      compositor (bare fallback structure kept). Previously KWin
+      sent every display refresh (e.g. 180 Hz) and videorate
+      dropped most frames after the copy: the main game-stutter
+      cause. Raw queue byte/time caps set to 0 (defaults were
+      below one 1440p frame), leaky drop-oldest, pipewiresrc
+      max-buffers bounded, VAAPI max-bframes=0/refs=1.
+    - NVENC (nvh264enc) auto-preferred when an NVIDIA device is
+      present; hardware-encoder failure degrades to the next
+      encoder instead of ending the recording.
+    - Ctrl+C copies the selection (with annotations) like the
+      Copy button (egui Event::Copy was not handled); in the OCR
+      panel it copies the extracted text.
+    - Recording capsule is never auto-shown, so it cannot enter
+      the recording (Wayland monitor capture has no per-window
+      exclusion); tray menu can show it, labelled as in-frame.
+
+ -- rustshot contributors
+
 rustshot (0.3.12) unstable; urgency=medium
 
   * Performance audit round 2 (startup / RAM / recording):

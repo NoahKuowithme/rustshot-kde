@@ -33,8 +33,13 @@ USAGE:
                                 microphone off (config.toml toggles);
                                 --no-audio disables both, --mic enables
                                 the microphone, --capsule keeps the
-                                control capsule visible (default:
-                                auto-hides after 1s, tray icon stops)
+                                control capsule visible (it WILL be
+                                recorded; default hidden, tray icon stops);
+                                --fps 30|60|120, --quality
+                                low|balanced|high|ultra,
+                                --max-height 0|1080|720,
+                                --encoder auto|nvenc|vaapi|x264
+                                (defaults from config.toml / options)
     rustshot record --stop      Stop the recording in progress
                                 (also: PrintScreen / `rustshot gui`
                                 or `rustshot record` again while
@@ -274,14 +279,24 @@ fn cmd_check() -> ExitCode {
     let cfg = config::load();
     {
         println!(
-            "[ok] 錄影偏好：系統聲音{}、麥克風{}、膠囊{}（選項面板或 ~/.config/rustshot/config.toml）",
+            "[ok] 錄影偏好：系統聲音{}、麥克風{}、膠囊{}、{}fps、畫質{}（{} kbps）、解析度{}、編碼器{}（選項面板或 ~/.config/rustshot/config.toml）",
             if cfg.system_audio() { "開" } else { "關" },
             if cfg.microphone() { "開" } else { "關" },
-            if cfg.show_capsule() {
-                "常駐顯示"
+            "隱藏（不入鏡，系統匣可叫出）",
+            cfg.record_fps(),
+            cfg.record_quality(),
+            cfg.record_bitrate_kbps(),
+            if cfg.record_max_height() == 0 {
+                "原生".to_string()
             } else {
-                "1 秒後自動隱藏"
-            }
+                format!("{}p", cfg.record_max_height())
+            },
+            cfg.record_encoder()
+        );
+        println!(
+            "[{}] NVIDIA GPU {}（NVENC 自動選用條件）",
+            if record::nvidia_gpu_present() { "ok" } else { "warn" },
+            if record::nvidia_gpu_present() { "存在" } else { "不存在，自動改用 VAAPI/x264" }
         );
     }
     let (repo, source) = update::resolve_repo(
@@ -306,10 +321,13 @@ fn cmd_record(args: &[String]) -> ExitCode {
     let cfg = config::load();
     let mut system_audio = cfg.system_audio();
     let mut microphone = cfg.microphone();
-    let mut show_capsule = cfg.show_capsule();
+    // Capsule never auto-shows (it would be recorded; Wayland has
+    // no per-window capture exclusion). Only explicit --capsule.
+    let mut show_capsule = false;
     let mut fps = cfg.record_fps();
-    let bitrate_kbps = cfg.record_bitrate_kbps();
-    let quality: &'static str = match cfg.record_quality() { "low" => "low", "balanced" => "balanced", "ultra" => "ultra", _ => "high" };
+    let mut quality: &'static str = match cfg.record_quality() { "low" => "low", "balanced" => "balanced", "ultra" => "ultra", _ => "high" };
+    let mut max_height = cfg.record_max_height();
+    let mut encoder_pref: &'static str = match cfg.record_encoder() { "nvenc" => "nvenc", "vaapi" => "vaapi", "x264" => "x264", _ => "auto" };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -348,7 +366,41 @@ fn cmd_record(args: &[String]) -> ExitCode {
                 match args.get(i).and_then(|v| v.parse::<u32>().ok()) {
                     Some(n) if (10..=120).contains(&n) => fps = n,
                     _ => {
-                        eprintln!("rustshot: --fps 後面要接 10-120（預設 30，遊戲友善；60 較順但較吃效能）");
+                        eprintln!("rustshot: --fps 後面要接 10-120（預設 30，遊戲友善；120 需螢幕更新率/compositor/編碼器跟得上）");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--quality" => {
+                i += 1;
+                match args.get(i).map(|v| v.as_str()) {
+                    Some(q @ ("low" | "balanced" | "high" | "ultra")) => {
+                        quality = match q { "low" => "low", "balanced" => "balanced", "ultra" => "ultra", _ => "high" }
+                    }
+                    _ => {
+                        eprintln!("rustshot: --quality 後面要接 low|balanced|high|ultra");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--max-height" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u32>().ok()) {
+                    Some(h @ (0 | 720 | 1080)) => max_height = h,
+                    _ => {
+                        eprintln!("rustshot: --max-height 後面要接 0（原生）|1080|720");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--encoder" => {
+                i += 1;
+                match args.get(i).map(|v| v.as_str()) {
+                    Some(e @ ("auto" | "nvenc" | "vaapi" | "x264")) => {
+                        encoder_pref = match e { "nvenc" => "nvenc", "vaapi" => "vaapi", "x264" => "x264", _ => "auto" }
+                    }
+                    _ => {
+                        eprintln!("rustshot: --encoder 後面要接 auto|nvenc|vaapi|x264");
                         return ExitCode::from(2);
                     }
                 }
@@ -360,6 +412,12 @@ fn cmd_record(args: &[String]) -> ExitCode {
         }
         i += 1;
     }
+    // Bitrate after fps/quality overrides settle (120 fps scales).
+    let bitrate_kbps = {
+        let mut c = cfg.clone();
+        c.record_quality = Some(quality.to_string());
+        c.record_bitrate_kbps_for_fps(fps)
+    };
     // Toggle: `rustshot record` while already recording stops it.
     if record::recording_active() {
         return match record::stop_recording() {
@@ -375,6 +433,8 @@ fn cmd_record(args: &[String]) -> ExitCode {
         fps,
         bitrate_kbps,
         quality,
+        max_height,
+        encoder_pref,
     }) {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
