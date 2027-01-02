@@ -20,8 +20,10 @@
 //!                              # via a faster x264 preset at low)
 //! record_bitrate_kbps = 20000  # explicit override of record_quality
 //! record_low_mode = false      # Discord low mode: 5s, <=20MB, 1080p30, 10Mbps
-//! record_show_capsule = false  # keep control capsule visible (default off:
-//!                              # it auto-hides so it is not recorded)
+//! record_show_capsule = false  # DEPRECATED/ignored: no rustshot
+//!                              # window is ever shown while recording
+//!                              # (it would be recorded; Wayland has no
+//!                              # per-window capture exclusion)
 //! ```
 //!
 //! Unknown keys and comments are preserved when the app rewrites the
@@ -63,15 +65,18 @@ pub const RECORD_ENCODER_CHOICES: [&str; 4] = ["auto", "nvenc", "vaapi", "x264"]
 
 impl Config {
     /// System-audio recording defaults ON (the user asked for sound);
-    /// microphone and always-visible capsule default OFF.
+    /// microphone defaults OFF.
     pub fn system_audio(&self) -> bool {
         self.record_system_audio.unwrap_or(true)
     }
     pub fn microphone(&self) -> bool {
         self.record_microphone.unwrap_or(false)
     }
+    /// Always false: the legacy `record_show_capsule` key is parsed
+    /// for compatibility but ignored. No rustshot window may appear
+    /// while recording, whatever old configs say.
     pub fn show_capsule(&self) -> bool {
-        self.record_show_capsule.unwrap_or(false)
+        false
     }
     /// Default 30 fps: half the capture/encode load of 60, the
     /// difference between playable and FPS-dropping while gaming.
@@ -267,7 +272,7 @@ mod tests {
 
     #[test]
     fn record_preferences_defaults_and_parsing() {
-        // Defaults: system audio on, microphone off, capsule hidden.
+        // Defaults: system audio on, microphone off, no window ever.
         let cfg = parse_config("");
         assert!(cfg.system_audio());
         assert!(!cfg.microphone());
@@ -277,7 +282,9 @@ mod tests {
         );
         assert!(!cfg.system_audio());
         assert!(cfg.microphone());
-        assert!(cfg.show_capsule());
+        // Legacy record_show_capsule=true is ignored: no rustshot
+        // window may appear while recording.
+        assert!(!cfg.show_capsule());
         // Invalid values fall back to defaults, quoted bools parse.
         let cfg = parse_config("record_system_audio = maybe\nrecord_microphone = 'true'\n");
         assert!(cfg.system_audio());

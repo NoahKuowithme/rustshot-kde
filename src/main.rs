@@ -32,9 +32,11 @@ USAGE:
                                 default 3). System audio on by default,
                                 microphone off (config.toml toggles);
                                 --no-audio disables both, --mic enables
-                                the microphone, --capsule keeps the
-                                control capsule visible (it WILL be
-                                recorded; default hidden, tray icon stops);
+                                the microphone. No rustshot window is
+                                shown while recording (it would be
+                                recorded; Wayland has no per-window
+                                exclusion) — stop via tray icon,
+                                Print key, or record --stop;
                                 --fps 30|60|120, --quality
                                 low|balanced|high|ultra,
                                 --max-height 0|1080|720,
@@ -285,7 +287,7 @@ fn cmd_check() -> ExitCode {
             "[ok] 錄影偏好：系統聲音{}、麥克風{}、膠囊{}、{}fps、畫質{}（{} kbps）、解析度{}、編碼器{}（選項面板或 ~/.config/rustshot/config.toml）",
             if cfg.system_audio() { "開" } else { "關" },
             if cfg.microphone() { "開" } else { "關" },
-            "隱藏（不入鏡，系統匣可叫出）",
+            "永不顯示（錄影期間無任何 rustshot 視窗）",
             cfg.record_fps(),
             cfg.record_quality(),
             cfg.record_bitrate_kbps(),
@@ -324,9 +326,6 @@ fn cmd_record(args: &[String]) -> ExitCode {
     let cfg = config::load();
     let mut system_audio = cfg.system_audio();
     let mut microphone = cfg.microphone();
-    // Capsule never auto-shows (it would be recorded; Wayland has
-    // no per-window capture exclusion). Only explicit --capsule.
-    let mut show_capsule = false;
     let mut fps = cfg.record_fps();
     let mut quality: &'static str = match cfg.record_quality() { "low" => "low", "balanced" => "balanced", "ultra" => "ultra", _ => "high" };
     let mut max_height = cfg.record_max_height();
@@ -364,7 +363,10 @@ fn cmd_record(args: &[String]) -> ExitCode {
                 microphone = false;
             }
             "--mic" => microphone = true,
-            "--capsule" => show_capsule = true,
+            // Deprecated no-op: a capsule would be recorded, and
+            // Wayland has no per-window capture exclusion, so no
+            // rustshot window is ever shown while recording.
+            "--capsule" => eprintln!("rustshot: --capsule 已廢棄並忽略：錄影期間不顯示任何 rustshot 視窗（會被錄進去）"),
             "--discord" | "--low" => low_mode = true,
             "--no-low" => low_mode = false,
             "--fps" => {
@@ -442,7 +444,6 @@ fn cmd_record(args: &[String]) -> ExitCode {
         types,
         system_audio,
         microphone,
-        show_capsule,
         fps,
         bitrate_kbps,
         quality,

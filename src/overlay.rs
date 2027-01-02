@@ -1934,8 +1934,8 @@ impl OverlayApp {
                         }
                         ui.label(
                             egui::RichText::new(self.label(
-                                "錄影膠囊預設隱藏、不會入鏡；停止用系統匣圖示或 Print 鍵（系統匣叫出膠囊後會入鏡）",
-                                "Recording capsule stays hidden and out of the recording; stop from the tray icon or Print key (showing it from the tray puts it in frame)",
+                                "錄影期間不顯示任何 rustshot 視窗、不會入鏡；停止用系統匣圖示或 Print 鍵",
+                                "No rustshot window is shown while recording; stop from the tray icon or Print key",
                             ))
                             .color(DIM_TEXT)
                             .size(12.0),

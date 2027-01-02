@@ -55,7 +55,7 @@ GPL-3.0-or-later（見 `LICENSE`）。
 - 右下角列：新的螢幕截圖下拉（矩形區域／全螢幕／目前螢幕／作用中
   視窗，重新擷取前會先隱藏 overlay 避免拍到自己）、新的錄製下拉
   （全螢幕／視窗／選擇器決定，見下）、選項（包含游標、錄系統聲音／
-  錄麥克風／錄影時顯示膠囊三個 toggle 持久化到 config.toml、延遲
+  錄麥克風兩個 toggle 持久化到 config.toml、延遲
   秒數、儲存／錄影資料夾、版本與檢查更新、標註顏色／粗細）。
 - 螢幕錄影（**可錄聲音**）：經 xdg-desktop-portal ScreenCast 彈出
   KDE 來源選擇器，PipeWire 串流交系統 GStreamer 編碼，幀率可在選項選 30/60/120、游標嵌入畫面。系統聲音（pulsesrc 錄預設輸出 sink 的
@@ -63,7 +63,7 @@ GPL-3.0-or-later（見 `LICENSE`）。
   `~/.config/rustshot/config.toml`，CLI `record --no-audio`／
   `--mic` 可覆寫；雙路都開以 audiomixer 混音，MP4 用 AAC
   （avenc_aac 優先）、WebM 用 Opus。缺音訊元件（pactl／pulsesrc／
-  編碼器）時誠實降級無聲並在膠囊／終端／通知說明原因，不讓錄影
+  編碼器）時誠實降級無聲並在終端／通知說明原因，不讓錄影
   失敗；`rustshot check` 逐項診斷音訊。編碼器依可用性自動選：
   nvh264enc（有 NVIDIA 顯卡時自動優先，專用編碼區塊）／
   vaapih264enc／x264enc／openh264enc（MP4）→ vp9enc／vp8enc（WebM）；
@@ -71,18 +71,16 @@ GPL-3.0-or-later（見 `LICENSE`）。
   compositor 與編碼器都跟得上（螢幕 60Hz 實際就是 60fps）；
   管線以 max-framerate 向 compositor 請求節流，不再接收每個
   更新幀再丟棄（高更新率螢幕錄影卡頓主因）。
-  浮動控制膠囊（紅點、計時、停止／隱藏按鈕、完整存檔路徑）
-  **預設完全不顯示**，不會被錄進去（Wayland 全螢幕擷取沒有
-  單一視窗排除，隱藏是唯一誠實做法；系統匣叫出後會入鏡，
-  選單有標示）；用系統匣圖示
-  停止（左鍵停止、右鍵選單停止／開啟存檔資料夾／顯示控制膠囊，
-  錄影結束圖示消失），或明確 `record --capsule` 顯示膠囊
-  （會入鏡）。截圖模式 Ctrl+C 直接複製選區（含標註），
-  與複製鍵相同；OCR 面板開啟時 Ctrl+C 複製辨識文字。注意系統匣圖示本身是面板的一部分，全螢幕錄影仍會
-  錄到它；視窗錄影本來就不含膠囊。停止走 SIGINT（gst-launch -e 送 EOS 正確收尾
-  mp4）→ 3 秒未退出 SIGTERM → 5 秒 SIGKILL 升級，膠囊、系統匣、
-  關閉膠囊、`rustshot record --stop` 都同一路徑；被強制停止會
-  誠實通知檔案可能損壞。MP4 採 fragment 化（每秒一個 fragment），異常中斷的檔案仍可播到最後完整 fragment；取捨是少數剪輯軟體對 fragmented MP4 支援較弱，mpv/VLC/ffmpeg 正常。程序存活判定讀 /proc 狀態，已退出未收割的 zombie gst-launch 視為已停止，膠囊立即關閉、不再對屍體升級訊號（0.3.5 修復）。存到 XDG 影片目錄底下的「螢幕錄影」（已存在優先）
+  **錄影期間完全不顯示任何 rustshot 視窗**（膠囊整組移除，
+  連隱藏視窗都不建）：Wayland 全螢幕擷取沒有單一視窗排除，
+  不建視窗是唯一保證不會入鏡的做法。`--capsule` 已廢棄為
+  no-op，舊設定 `record_show_capsule` 直接忽略。用系統匣圖示
+  停止（右鍵選單只有停止）、Print 鍵或 `record --stop`；
+  Discord 倒數／大小顯示在系統匣 tooltip。注意系統匣圖示
+  本身是面板的一部分，全螢幕錄影仍會錄到它。停止走 SIGINT（gst-launch -e 送 EOS 正確收尾
+  mp4）→ 3 秒未退出 SIGTERM → 5 秒 SIGKILL 升級，系統匣、
+  Print 鍵、`rustshot record --stop` 都同一路徑；被強制停止會
+  誠實通知檔案可能損壞。MP4 採 fragment 化（每秒一個 fragment），異常中斷的檔案仍可播到最後完整 fragment；取捨是少數剪輯軟體對 fragmented MP4 支援較弱，mpv/VLC/ffmpeg 正常。程序存活判定讀 /proc 狀態，已退出未收割的 zombie gst-launch 視為已停止，錄影程序立即退出、不再對屍體升級訊號（0.3.5 修復）。存到 XDG 影片目錄底下的「螢幕錄影」（已存在優先）
   或「Screencasts」，檔名 `rustshot-<時間>.mp4/.webm`，目錄自動建立。
   缺 gst-launch／pipewiresrc／編碼器時按鈕停用並在 tooltip 說明缺什麼，
   `rustshot check` 會逐項診斷。
@@ -109,7 +107,7 @@ GPL-3.0-or-later（見 `LICENSE`）。
 
 - `gui` 預設擷取游標所在螢幕；跨螢幕連續框選未做（全螢幕模式可截
   整個 workspace 後在圖上框選）。
-- 無釘選、無上傳。系統匣圖示在全螢幕錄影中仍會入鏡（面板區域）；膠囊預設自動隱藏。
+- 無釘選、無上傳。系統匣圖示在全螢幕錄影中仍會入鏡（面板區域）；錄影期間永不顯示任何 rustshot 視窗。
 - 馬賽克預覽為半透明灰框，實際馬賽克在匯出（複製／存檔）時套用。
 - 非 KDE 桌面（portal fallback）未實作，會給明確錯誤訊息。
 - 中文 IME 在文字工具內的組字行為未實機驗證。
@@ -193,8 +191,8 @@ rustshot 用 Plasma 的標準方式註冊全域快捷鍵：desktop 檔宣告
 是否就位。
 
 錄影存檔目錄是 XDG 影片目錄底下的「**螢幕錄影**」（不是「螢幕錄製」），
-例如 `~/影片/螢幕錄影/rustshot-<時間>.mp4`。錄影中的小膠囊浮窗與
-錄完通知都顯示完整路徑，通知還有「開啟資料夾」「播放影片」動作，
+例如 `~/影片/螢幕錄影/rustshot-<時間>.mp4`。錄完通知顯示完整
+路徑，還有「開啟資料夾」「播放影片」動作，
 不用自己找檔案。錄影失敗（沒有產出檔案）會跳 critical 通知並在
 終端印出 log 尾段，不會假裝存好。
 
@@ -228,7 +226,7 @@ rustshot full       # 整個 workspace 存到預設截圖資料夾/rustshot-<時
 rustshot full -o /path/to/out.png
 rustshot full --active --cursor
 rustshot record     # 錄影：portal 選擇器選螢幕/視窗（系統聲音預設開）
-rustshot record --no-audio   # 無聲；--mic 加麥克風；--capsule 膠囊常駐顯示
+rustshot record --no-audio   # 無聲；--mic 加麥克風
 rustshot record --monitor   # 只允許選螢幕；--window 只允許選視窗
 rustshot record --stop      # 停止進行中的錄影
 rustshot update --check     # 查 GitHub Releases 最新版
@@ -327,4 +325,4 @@ Release，改版本號 push 即可。
 
 tarball 版：`./uninstall.sh` 移除 binary、授權 .desktop 檔與圖示。
 deb 版：`sudo apt remove rustshot`。Print 鍵綁定請手動改回原本的截圖工具。
-- Discord 低錄影模式：選項面板開關或 `record_low_mode = true`／CLI `record --discord`，5 秒自動停止封裝、1080p30、10Mbps H.264+AAC，檔案約 6.4MB（上限 20MB，超限看門狗提早停），膠囊即時顯示倒數與大小。
+- Discord 低錄影模式：選項面板開關或 `record_low_mode = true`／CLI `record --discord`，5 秒自動停止封裝、1080p30、10Mbps H.264+AAC，檔案約 6.4MB（上限 20MB，超限看門狗提早停），系統匣 tooltip 即時顯示倒數與大小。

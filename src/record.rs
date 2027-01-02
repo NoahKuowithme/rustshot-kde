@@ -682,7 +682,7 @@ pub fn detect_audio() -> AudioAvailability {
 /// Anything missing (pactl, device, pulsesrc, encoder, mixer)
 /// degrades that source away and reports why, so recording never
 /// fails just because audio is unavailable; the caller surfaces
-/// the reason in the capsule/terminal/notification.
+/// the reason in the terminal/notification.
 pub fn resolve_audio_plan(
     want_system: bool,
     want_mic: bool,
@@ -892,9 +892,9 @@ fn proc_stat_state(content: &str) -> Option<char> {
 /// (state Z) has already exited: it just has not been reaped by
 /// its parent yet. kill(pid, 0) still succeeds for zombies, which
 /// deadlocked 0.3.4: gst exited on SIGINT, became a zombie child
-/// of the recorder (reaped only after the capsule window closes),
+/// of the recorder (reaped only after the recorder exits),
 /// and every pid_alive check kept reporting it alive, so the
-/// capsule never closed and the stop monitor escalated signals
+/// recorder never exited and the stop monitor escalated signals
 /// against a corpse. /proc is therefore authoritative; kill(pid, 0)
 /// remains only as a fallback when /proc is unreadable for a
 /// reason other than the process being gone.
@@ -911,8 +911,8 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-/// Shared stop request between capsule button, tray icon, window
-/// close, and the escalation monitor thread.
+/// Shared stop request between tray icon, Print-key toggle,
+/// `record --stop`, and the escalation monitor thread.
 pub struct StopControl {
     requested: std::sync::atomic::AtomicBool,
     /// Signals sent so far: 0 none, 1 SIGINT, 2 SIGTERM, 3 SIGKILL.
@@ -940,28 +940,6 @@ impl StopControl {
     /// not guaranteed, the file may be damaged.
     pub fn forced(&self) -> bool {
         self.stage() >= 2
-    }
-}
-
-/// Shared capsule-visibility request: the tray menu asks for the
-/// capsule back while it is auto-hidden (so it is not recorded).
-pub struct CapsuleControl {
-    show_requested: std::sync::atomic::AtomicBool,
-}
-
-impl CapsuleControl {
-    pub fn new() -> Self {
-        CapsuleControl {
-            show_requested: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-    pub fn request_show(&self) {
-        self.show_requested
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-    pub fn take_show_request(&self) -> bool {
-        self.show_requested
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -1328,202 +1306,10 @@ impl PortalSession {
 }
 
 // ---------------------------------------------------------------------------
-// Recording driver + floating control window
+// Recording driver (no window while recording: Wayland monitor
+// capture has no per-window exclusion, so any rustshot window
+// would be recorded. Status/stop live in the tray + notifications.)
 // ---------------------------------------------------------------------------
-
-struct ControlApp {
-    active: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    output: PathBuf,
-    started: Instant,
-    stopping: bool,
-    stop: std::sync::Arc<StopControl>,
-    gst_exited: bool,
-    positioned: bool,
-    has_audio: bool,
-    /// Why audio degraded to silent, if it did (hover text).
-    audio_note: Option<String>,
-    capsule: std::sync::Arc<CapsuleControl>,
-    visible: bool,
-    /// Auto-hide deadline (default: 1s after start so the user sees
-    /// recording began, then the capsule leaves the recording).
-    hide_at: Option<Instant>,
-    low_mode: bool,
-}
-
-impl eframe::App for ControlApp {
-    fn update(&mut self, ctx: &eframe::egui::Context, _frame: &mut eframe::Frame) {
-        use eframe::egui;
-        if !self.active.load(std::sync::atomic::Ordering::SeqCst) {
-            self.gst_exited = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        // Tray menu can call the auto-hidden capsule back; it then
-        // stays until the hide button is pressed.
-        if self.capsule.take_show_request() {
-            self.visible = true;
-            self.hide_at = None;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        }
-        if self.visible && !self.stopping {
-            if let Some(at) = self.hide_at {
-                if Instant::now() >= at {
-                    self.visible = false;
-                    self.hide_at = None;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                }
-            }
-        }
-        // Closing the control window means stop, not abandon.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.stopping {
-            self.stop();
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
-        // Best-effort corner placement: ask for the bottom-right corner
-        // once the monitor size is known. Wayland compositors may ignore
-        // client position requests; the capsule is draggable either way.
-        if !self.positioned {
-            if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
-                let size = egui::vec2(CAPSULE_W, CAPSULE_H);
-                let pos = egui::pos2(
-                    (monitor.x - size.x - 16.0).max(0.0),
-                    (monitor.y - size.y - 16.0).max(0.0),
-                );
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
-                self.positioned = true;
-            }
-        }
-        let elapsed = self.started.elapsed().as_secs();
-        // Small translucent capsule: red dot + timer + stop on the first
-        // row, full save path (small, hover for the whole string) below.
-        let frame = egui::Frame::new()
-            .fill(egui::Color32::from_rgba_unmultiplied(16, 19, 27, 222))
-            .stroke(egui::Stroke::new(
-                1.0_f32,
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-            ))
-            .corner_radius(18.0)
-            .inner_margin(egui::Margin::symmetric(12, 7));
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(egui::Color32::TRANSPARENT))
-            .show(ctx, |ui| {
-                // Register the drag area FIRST: egui hit-tests the
-                // last-added widget on top, so the stop button added
-                // below wins its own clicks. (Registering drag after
-                // the button covered it and swallowed stop clicks.)
-                let drag = ui.interact(
-                    ui.max_rect(),
-                    egui::Id::new("record-capsule-drag"),
-                    egui::Sense::drag(),
-                );
-                if drag.drag_started() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-                let _inner = frame.show(ui, |ui| {
-                    ui.set_width(CAPSULE_W - 24.0);
-                    ui.horizontal(|ui| {
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                        let blink = (elapsed % 2) == 0;
-                        let color = if blink {
-                            egui::Color32::from_rgb(255, 59, 48)
-                        } else {
-                            egui::Color32::from_rgb(120, 30, 26)
-                        };
-                        ui.painter().circle_filled(rect.center(), 5.0, color);
-                        ui.label(
-                            egui::RichText::new(format!("{:02}:{:02}", elapsed / 60, elapsed % 60))
-                                .size(14.0)
-                                .monospace()
-                                .color(egui::Color32::WHITE),
-                        );
-                        let label = if self.low_mode {
-                            // Live size + countdown for Discord cap.
-                            let size = std::fs::metadata(&self.output).map(|m| m.len()).unwrap_or(0);
-                            let left = crate::config::LOW_MODE_SECONDS.saturating_sub(elapsed);
-                            if self.has_audio { format!("Discord 低錄影 {left}s · {:.1}/20 MB", size as f64/1e6) } else { format!("Discord 低錄影（無聲）{left}s · {:.1}/20 MB", size as f64/1e6) }
-                        } else if self.has_audio {
-                            "錄影中".to_string()
-                        } else {
-                            "錄影中（無聲）".to_string()
-                        };
-                        let resp = ui.label(
-                            egui::RichText::new(&label)
-                                .size(11.0)
-                                .color(egui::Color32::from_rgb(170, 178, 192)),
-                        );
-                        if let Some(note) = &self.audio_note {
-                            resp.on_hover_text(format!("聲音降級為無聲：{note}"));
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let label = if self.stopping {
-                                match self.stop.stage() {
-                                    0 | 1 => "停止中…",
-                                    _ => "強制停止中…",
-                                }
-                            } else {
-                                "■ 停止"
-                            };
-                            let btn = egui::Button::new(
-                                egui::RichText::new(label)
-                                    .size(12.0)
-                                    .color(egui::Color32::WHITE),
-                            )
-                            .fill(egui::Color32::from_rgb(198, 40, 49))
-                            .corner_radius(10.0);
-                            if ui.add_enabled(!self.stopping, btn).clicked() {
-                                self.stop();
-                            }
-                            // Hide so the capsule is not recorded;
-                            // tray menu brings it back.
-                            let hide = egui::Button::new(
-                                egui::RichText::new("隱藏")
-                                    .size(12.0)
-                                    .color(egui::Color32::from_rgb(200, 208, 220)),
-                            )
-                            .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24))
-                            .corner_radius(10.0);
-                            if ui.add_enabled(!self.stopping, hide).clicked() {
-                                self.visible = false;
-                                self.hide_at = None;
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                            }
-                        });
-                    });
-                    let path = self.output.display().to_string();
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&path)
-                                .size(10.5)
-                                .color(egui::Color32::from_rgb(150, 160, 176)),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&path);
-                });
-            });
-        // Timer/blink granularity is 1 s: repaint on the second
-        // boundary instead of a fixed 250 ms poll (4x fewer
-        // wakeups/GPU frames while the capsule is visible; hidden
-        // stays 1 s so show/stop state is still picked up).
-        let repaint_ms = if self.visible {
-            1000 - (self.started.elapsed().as_millis() % 1000) as u64 + 20
-        } else {
-            1000
-        };
-        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
-    }
-}
-
-const CAPSULE_W: f32 = 372.0;
-const CAPSULE_H: f32 = 58.0;
-
-impl ControlApp {
-    fn stop(&mut self) {
-        self.stopping = true;
-        self.stop.request();
-    }
-}
 
 /// Arguments for the "recording finished" notification. With actions,
 /// notify-send waits and prints the chosen action id to stdout; the
@@ -1619,10 +1405,6 @@ pub struct RecordOptions {
     pub types: u32,
     pub system_audio: bool,
     pub microphone: bool,
-    /// Keep the control capsule visible for the whole recording.
-    /// Default off: it auto-hides after 1s so it is not recorded;
-    /// the tray icon remains for stopping.
-    pub show_capsule: bool,
     pub fps: u32,
     pub bitrate_kbps: u32,
     /// Quality preset name (low|balanced|high|ultra).
@@ -1635,8 +1417,10 @@ pub struct RecordOptions {
     pub low_mode: bool,
 }
 
-/// Record one portal-selected source until stopped (capsule button,
-/// tray icon, window close, or `rustshot record --stop`).
+/// Record one portal-selected source until stopped (tray icon,
+/// Print key toggle, or `rustshot record --stop`). No rustshot
+/// window is created while recording, so nothing of ours can
+/// enter the file (Wayland has no per-window capture exclusion).
 
 /// Spawn one gst-launch attempt, appending to the persistent log
 /// with a header naming the encoder actually chosen (VAAPI vs
@@ -1821,16 +1605,9 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
                     audio.has_audio(),
                     seg.display()
                 );
-                let _ = std::process::Command::new("notify-send")
-                    .args([
-                        "--app-name=rustshot",
-                        "--icon=rustshot",
-                        "rustshot 錄影中斷，已自動續錄",
-                        &format!("第 {part} 段：{}\nlog：{}", seg.display(), log_path.display()),
-                    ])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
+                // No notification here: it would be recorded.
+                // The log line above is the record; the finished
+                // notification fires after recording ends.
                 std::thread::sleep(Duration::from_millis(500));
                 if stop.requested() {
                     break code;
@@ -1901,7 +1678,7 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
     };
     let _ = std::fs::write(state_path(), format_state(&state));
     println!(
-        "錄影中（{}）：{} — 停止：系統匣圖示、膠囊按鈕或 rustshot record --stop",
+        "錄影中（{}）：{} — 停止：系統匣圖示、Print 鍵或 rustshot record --stop（錄影期間不顯示任何 rustshot 視窗）",
         if has_audio {
             "含聲音"
         } else {
@@ -1911,95 +1688,24 @@ pub fn run_record(opts: RecordOptions) -> Result<PathBuf, String> {
     );
     println!("log: {}", log_path.display());
 
-    // Floating control window; returns when gst exits.
+    // No control window at all while recording (not even hidden):
+    // Wayland monitor capture has no per-window exclusion, so the
+    // only guarantee the capsule/preview never enters the file is
+    // to create no rustshot window. Status and stop live in the
+    // tray icon (tooltip carries timer / Discord countdown+size)
+    // and notifications; Print key / `record --stop` also stop.
     let started = Instant::now();
-    // System-tray icon for the recording duration (left click or
-    // right-click menu stops); dropped at the end of run_record.
-    let capsule = std::sync::Arc::new(CapsuleControl::new());
     let _tray = crate::tray::spawn(
         output.clone(),
         started,
         stop.clone(),
-        capsule.clone(),
         has_audio,
+        opts.low_mode,
     );
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Rustshot 錄影中")
-            .with_app_id("rustshot")
-            .with_inner_size([CAPSULE_W, CAPSULE_H])
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_always_on_top()
-            .with_resizable(false)
-            // Never steal focus from the game, and never enter the
-            // recording: Wayland monitor capture (portal/PipeWire)
-            // has NO per-window exclusion, so the only honest way
-            // to keep the capsule out of the file is to not show
-            // it. Only an explicit --capsule shows it (and then it
-            // IS recorded; the tray menu says so too).
-            .with_active(false)
-            .with_visible(opts.show_capsule),
-        ..Default::default()
-    };
-    let app_output = output.clone();
-    let app_active = active.clone();
-    let watch_active = active.clone();
-    let app_stop = stop.clone();
-    let app_capsule = capsule.clone();
-    // No auto-show/auto-hide dance: hidden from the first frame.
-    let hide_at: Option<Instant> = None;
-    let window_result = eframe::run_native(
-        "rustshot",
-        options,
-        Box::new(move |cc| {
-            crate::overlay::apply_cjk_font(&cc.egui_ctx);
-            // Watcher thread: a hidden capsule may stop receiving
-            // frames, so showing it again (tray menu) and closing it
-            // when gst exits cannot rely on update() alone. egui
-            // Context viewport commands are thread-safe.
-            let ctx = cc.egui_ctx.clone();
-            let watch_capsule = app_capsule.clone();
-            std::thread::spawn(move || loop {
-                if !watch_active.load(std::sync::atomic::Ordering::SeqCst) {
-                    ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
-                    ctx.request_repaint();
-                    break;
-                }
-                if watch_capsule.take_show_request() {
-                    // Re-arm for update() to sync its visible flag.
-                    watch_capsule.request_show();
-                    ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
-                    ctx.request_repaint();
-                    std::thread::sleep(Duration::from_millis(300));
-                }
-                std::thread::sleep(Duration::from_millis(250));
-            });
-            Ok(Box::new(ControlApp {
-                active: app_active,
-                output: app_output,
-                started,
-                stopping: false,
-                stop: app_stop,
-                gst_exited: false,
-                positioned: false,
-                has_audio,
-                audio_note,
-                capsule: app_capsule,
-                visible: opts.show_capsule,
-                hide_at,
-                low_mode: opts.low_mode,
-            }))
-        }),
-    );
-    if let Err(e) = window_result {
-        // No control window (e.g. display gone): still stop cleanly.
-        eprintln!("rustshot: 控制窗啟動失敗（{e}），停止錄影中…");
-        stop.request();
+    while active.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(200));
     }
-
-    // Supervisor owns gst; if the window closed while recording
-    // is still active that means stop, otherwise it already ended.
+    // Supervisor owns gst; active is false here, so it already ended.
     if active.load(std::sync::atomic::Ordering::SeqCst) && !stop.requested() {
         stop.request();
     }
@@ -2324,7 +2030,7 @@ mod tests {
             Some('S')
         );
         // Zombie: exited but unreaped. Must read as not alive, or
-        // the capsule/monitor deadlock returns (0.3.4 bug).
+        // the recorder/monitor deadlock returns (0.3.4 bug).
         assert_eq!(
             proc_stat_state("1234 (gst-launch-1.0) Z 1000 1234 1234 0 -1 4194304"),
             Some('Z')

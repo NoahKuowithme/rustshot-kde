@@ -21,13 +21,11 @@ use zbus::blocking::connection::Builder;
 use zbus::blocking::Connection;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
-use crate::record::{CapsuleControl, StopControl};
+use crate::record::StopControl;
 
 pub const ITEM_PATH: &str = "/StatusNotifierItem";
 pub const MENU_PATH: &str = "/MenuBar";
 pub const MENU_STOP_ID: i32 = 1;
-pub const MENU_OPEN_FOLDER_ID: i32 = 2;
-pub const MENU_SHOW_CAPSULE_ID: i32 = 3;
 
 /// Pure assembly of the SNI property values (unit-tested).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +44,8 @@ pub fn tray_properties(
     output: &std::path::Path,
     elapsed_secs: u64,
     has_audio: bool,
+    low_mode: bool,
+    size_bytes: u64,
 ) -> TrayProperties {
     TrayProperties {
         category: "ApplicationStatus",
@@ -58,12 +58,17 @@ pub fn tray_properties(
         status: "Active",
         // Theme icon; names are preferred over pixmaps by hosts.
         icon_name: "media-record",
-        tooltip_title: if has_audio {
+        tooltip_title: if low_mode {
+            // Discord countdown/size live here now: no capsule
+            // window may exist while recording.
+            let left = crate::config::LOW_MODE_SECONDS.saturating_sub(elapsed_secs);
+            format!("Discord 低錄影 {left}s · {:.1}/20 MB", size_bytes as f64 / 1e6)
+        } else if has_audio {
             "rustshot 錄影中（含聲音）".to_string()
         } else {
             "rustshot 錄影中（只有影像，沒有聲音）".to_string()
         },
-        tooltip_body: format!("存到 {}\n左鍵停止錄影，右鍵開啟選單", output.display()),
+        tooltip_body: format!("存到 {}\n左鍵停止錄影，右鍵開啟選單\n錄影期間不顯示任何 rustshot 視窗", output.display()),
         item_is_menu: false,
     }
 }
@@ -76,6 +81,7 @@ struct TrayItem {
     started: Instant,
     stop: Arc<StopControl>,
     has_audio: bool,
+    low_mode: bool,
 }
 
 #[zbus::interface(name = "org.kde.StatusNotifierItem")]
@@ -94,6 +100,8 @@ impl TrayItem {
             &self.output,
             self.started.elapsed().as_secs(),
             self.has_audio,
+            self.low_mode,
+            std::fs::metadata(&self.output).map(|m| m.len()).unwrap_or(0),
         )
         .title
     }
@@ -139,6 +147,8 @@ impl TrayItem {
             &self.output,
             self.started.elapsed().as_secs(),
             self.has_audio,
+            self.low_mode,
+            std::fs::metadata(&self.output).map(|m| m.len()).unwrap_or(0),
         );
         (
             props.icon_name.to_string(),
@@ -157,7 +167,7 @@ impl TrayItem {
     }
 
     /// Primary click: stop the recording (same escalation path as
-    /// the capsule button and `record --stop`).
+    /// the Print-key toggle and `record --stop`).
     fn activate(&self, _x: i32, _y: i32) {
         self.stop.request();
     }
@@ -201,19 +211,16 @@ pub fn menu_layout() -> (u32, MenuLayout) {
         (
             0,
             root_props,
-            vec![
-                menu_item(MENU_STOP_ID, "停止錄影"),
-                menu_item(MENU_OPEN_FOLDER_ID, "開啟存檔資料夾"),
-                menu_item(MENU_SHOW_CAPSULE_ID, "顯示控制膠囊（會被錄進去）"),
-            ],
+            // Stop only: no capsule to summon and no folder window
+            // to open mid-recording (both would enter the file;
+            // Wayland has no per-window capture exclusion).
+            vec![menu_item(MENU_STOP_ID, "停止錄影")],
         ),
     )
 }
 
 struct TrayMenu {
-    output: PathBuf,
     stop: Arc<StopControl>,
-    capsule: Arc<CapsuleControl>,
 }
 
 #[zbus::interface(name = "com.canonical.dbusmenu")]
@@ -260,15 +267,8 @@ impl TrayMenu {
         if event_id != "clicked" {
             return;
         }
-        match id {
-            MENU_STOP_ID => self.stop.request(),
-            MENU_OPEN_FOLDER_ID => {
-                if let Some(dir) = self.output.parent() {
-                    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
-                }
-            }
-            MENU_SHOW_CAPSULE_ID => self.capsule.request_show(),
-            _ => {}
+        if id == MENU_STOP_ID {
+            self.stop.request();
         }
     }
 
@@ -279,27 +279,25 @@ impl TrayMenu {
 
 /// Register the tray icon for the duration of one recording. Returns
 /// the connection to keep alive; dropping it (recorder exit) removes
-/// the icon. Failure is non-fatal: recording continues with the
-/// capsule only.
+/// the icon. Failure is non-fatal: recording continues, stop via
+/// Print key or `record --stop`. This icon (in the panel) is the
+/// only rustshot presence while recording; no window is created.
 pub fn spawn(
     output: PathBuf,
     started: Instant,
     stop: Arc<StopControl>,
-    capsule: Arc<CapsuleControl>,
     has_audio: bool,
+    low_mode: bool,
 ) -> Option<Connection> {
     let bus_name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
     let item = TrayItem {
-        output: output.clone(),
+        output,
         started,
         stop: stop.clone(),
         has_audio,
+        low_mode,
     };
-    let menu = TrayMenu {
-        output,
-        stop,
-        capsule,
-    };
+    let menu = TrayMenu { stop };
     let conn = Builder::session()
         .ok()?
         .name(bus_name.as_str())
@@ -321,7 +319,7 @@ pub fn spawn(
         Ok(_) => Some(conn),
         Err(e) => {
             eprintln!(
-                "rustshot: 系統匣圖示註冊失敗（{e}），錄影繼續，停止請用膠囊或 record --stop"
+                "rustshot: 系統匣圖示註冊失敗（{e}），錄影繼續，停止請用 Print 鍵或 record --stop"
             );
             None
         }
@@ -338,6 +336,8 @@ mod tests {
             std::path::Path::new("/videos/螢幕錄影/rustshot-x.mp4"),
             125,
             true,
+            false,
+            0,
         );
         assert_eq!(props.category, "ApplicationStatus");
         assert_eq!(props.status, "Active");
@@ -352,10 +352,25 @@ mod tests {
     }
 
     #[test]
-    fn menu_has_stop_and_open_folder() {
+    fn menu_is_stop_only_no_capsule_no_folder() {
+        // Nothing in the tray menu may put a window on screen
+        // mid-recording (it would be recorded).
         let (revision, (root_id, _props, children)) = menu_layout();
         assert_eq!(revision, 1);
         assert_eq!(root_id, 0);
-        assert_eq!(children.len(), 3);
+        assert_eq!(children.len(), 1);
+    }
+
+    #[test]
+    fn low_mode_status_lives_in_tray_tooltip() {
+        let props = tray_properties(
+            std::path::Path::new("/videos/x.mp4"),
+            2,
+            true,
+            true,
+            6_400_000,
+        );
+        assert!(props.tooltip_title.contains("Discord 低錄影 3s"), "{}", props.tooltip_title);
+        assert!(props.tooltip_title.contains("6.4/20 MB"), "{}", props.tooltip_title);
     }
 }

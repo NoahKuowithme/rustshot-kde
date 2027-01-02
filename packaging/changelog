@@ -1,3 +1,17 @@
+rustshot (0.3.15) unstable; urgency=medium
+
+  * Recording never shows any rustshot window: the control capsule
+    is gone entirely (no hidden window either), --capsule is a
+    deprecated no-op, the legacy record_show_capsule config key is
+    ignored, and the tray menu is stop-only (no summon capsule, no
+    open-folder window mid-recording). Wayland monitor capture has
+    no per-window exclusion, so not creating a window is the only
+    guarantee. Status/stop via tray icon (Discord countdown/size in
+    its tooltip), Print key, record --stop, and notifications after
+    recording ends; mid-recording notifications are suppressed.
+
+ -- rustshot contributors
+
 rustshot (0.3.14) unstable; urgency=medium
 
   * Discord low recording mode: 5s auto-stop, <=20MB, 1080p30,

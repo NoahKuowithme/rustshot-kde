@@ -65,8 +65,7 @@ Project license: GPL-3.0-or-later (see `LICENSE`).
   screen / current screen / active window; the overlay hides itself
   before recapturing so it is not in the shot), new recording menu
   (full screen / window / picker decides), options (include cursor,
-  record system audio / microphone / show capsule while recording
-  toggles persisted to config.toml, delay seconds, save/recording
+  record system audio / microphone toggles persisted to config.toml, delay seconds, save/recording
   folders, version + check for updates, annotation color/thickness).
 - Screen recording **with audio**: the xdg-desktop-portal
   ScreenCast picker selects the source, PipeWire feeds a system
@@ -77,17 +76,19 @@ Project license: GPL-3.0-or-later (see `LICENSE`).
   `record --no-audio` / `record --mic`. Both on mixes through
   audiomixer; AAC goes into MP4 (avenc_aac preferred), Opus into
   WebM. Missing audio components (pactl, pulsesrc, encoder) degrade
-  to silent video with the reason shown in the capsule/terminal/
+  to silent video with the reason shown in the terminal/
   notification instead of failing the recording; `rustshot check`
   diagnoses each audio part. Encoder auto-selected by availability:
   vaapih264enc / x264enc / openh264enc (MP4), then vp9enc / vp8enc
-  (WebM). The floating control capsule (dot, timer, stop/hide
-  buttons, save path) **auto-hides 1s after recording starts** so it
-  is not in the recording; stop from the system-tray icon, bring the
-  capsule back from the tray right-click menu, or keep it visible
-  with the options toggle / `record --capsule`. Note the tray icon
-  itself is part of the panel, so it still appears in full-screen
-  recordings (window recordings never include the capsule).
+  (WebM). **No rustshot window is shown while recording** (no
+  capsule at all, not even hidden): Wayland monitor capture has
+  no per-window exclusion, so not creating a window is the only
+  guarantee it cannot enter the file. `--capsule` is a deprecated
+  no-op and the legacy `record_show_capsule` config key is
+  ignored. Stop from the tray icon (stop-only menu), the Print
+  key, or `record --stop`; Discord countdown/size live in the
+  tray tooltip. Note the tray icon itself is part of the panel,
+  so it still appears in full-screen recordings.
   Stopping sends EOS so the container finalizes cleanly. Files land in
   a screencasts subfolder of the XDG Videos directory (existing
   `螢幕錄影` wins, then `Screencasts`), named `rustshot-<time>.mp4/.webm`.
@@ -122,7 +123,7 @@ Project license: GPL-3.0-or-later (see `LICENSE`).
 - `gui` captures the monitor under the pointer by default; continuous
   cross-monitor selection is not implemented (full-screen mode captures
   the whole workspace, then you select on the image).
-- No pinning or upload. The tray icon appears in full-screen recordings (panel area); the capsule auto-hides by default.
+- No pinning or upload. The tray icon appears in full-screen recordings (panel area); no rustshot window is ever shown while recording.
 - Pixelate preview is a translucent gray box; the mosaic is applied at
   export (copy/save).
 - No portal fallback for non-KDE desktops; it fails with a clear error.
@@ -202,7 +203,7 @@ for the tarball), so it appears in System Settings → Shortcuts —
 search "rustshot" to rebind:
 
 - `Print` — region screenshot (overlay); **while recording, Print stops the recording** (no overlay)
-- Recording quality: options panel or `record_quality = "high"` in config (low 6000 / balanced 12000 / high 20000 default / ultra 35000 kbps, doubled at 120 fps; `record_bitrate_kbps` overrides), `record_fps = 30|60|120`, `record_max_height = 0|1080|720`, `record_encoder = "auto"|"nvenc"|"vaapi"|"x264"`; CLI `--fps/--quality/--max-height/--encoder` override. 120 fps needs display refresh, compositor and encoder to sustain it (a 60 Hz display records 60 fps); the pipeline requests pacing via max-framerate instead of receiving every refresh and dropping frames. Ctrl+C copies the selection (with annotations) like the Copy button. The recording capsule is hidden by default and never enters the recording (Wayland monitor capture has no per-window exclusion; showing it from the tray puts it in frame). VBR, 2s GOP
+- Recording quality: options panel or `record_quality = "high"` in config (low 6000 / balanced 12000 / high 20000 default / ultra 35000 kbps, doubled at 120 fps; `record_bitrate_kbps` overrides), `record_fps = 30|60|120`, `record_max_height = 0|1080|720`, `record_encoder = "auto"|"nvenc"|"vaapi"|"x264"`; CLI `--fps/--quality/--max-height/--encoder` override. 120 fps needs display refresh, compositor and encoder to sustain it (a 60 Hz display records 60 fps); the pipeline requests pacing via max-framerate instead of receiving every refresh and dropping frames. Ctrl+C copies the selection (with annotations) like the Copy button. No rustshot window is created while recording, so nothing of ours can enter the file (Wayland monitor capture has no per-window exclusion). VBR, 2s GOP
 - `Shift+Print` — full screen screenshot
 - `Meta+Shift+R` — screen recording
 
@@ -216,17 +217,16 @@ whether the declaration and the kglobalaccel link are in place.
 Recordings land in the screencasts subfolder of the XDG Videos
 directory (「螢幕錄影」on a Traditional Chinese system, not
 「螢幕錄製」), e.g. `~/影片/螢幕錄影/rustshot-<time>.mp4`. The
-recording capsule and the finished notification both show the full
-path, and the notification carries open-folder / play actions, so
-While recording, a system-tray icon also appears (left click stops;
-right-click menu stops, opens the save folder, or shows the control
-capsule again; it disappears when recording ends). The capsule
-auto-hides 1s after the start by default so it is not recorded; the
-tray icon itself is panel area and still shows in full-screen
-recordings. Stopping escalates SIGINT (gst-launch -e forces EOS
-so mp4mux finalizes the file) -> SIGTERM after 3s -> SIGKILL after
-5s, from the capsule, tray, window close, or `record --stop` alike;
-a forced stop notifies honestly that the file may be damaged. MP4 output is fragmented (1s fragments) so an abnormally terminated recording still plays up to the last complete fragment; the tradeoff is weaker support in some editors, while mpv/VLC/ffmpeg handle it fine. Process liveness checks read /proc state, so an exited-but-unreaped (zombie) gst-launch counts as stopped and the capsule closes immediately instead of escalating against a corpse (0.3.5 fix).
+finished notification shows the full path and carries
+open-folder / play actions. While recording, only a system-tray
+icon appears (left click stops; right-click menu is stop-only;
+it disappears when recording ends) — no rustshot window is
+created, so nothing of ours can be recorded. The tray icon
+itself is panel area and still shows in full-screen recordings.
+Stopping escalates SIGINT (gst-launch -e forces EOS so mp4mux
+finalizes the file) -> SIGTERM after 3s -> SIGKILL after 5s,
+from the tray, Print key, or `record --stop` alike;
+a forced stop notifies honestly that the file may be damaged. MP4 output is fragmented (1s fragments) so an abnormally terminated recording still plays up to the last complete fragment; the tradeoff is weaker support in some editors, while mpv/VLC/ffmpeg handle it fine. Process liveness checks read /proc state, so an exited-but-unreaped (zombie) gst-launch counts as stopped and the recorder exits immediately instead of escalating against a corpse (0.3.5 fix).
 there is no hunting for the file. A failed recording (no output
 file) raises a critical notification and prints the log tail instead
 of pretending it saved.
@@ -266,7 +266,7 @@ rustshot full       # whole workspace to <default screenshots folder>/rustshot-<
 rustshot full -o /path/to/out.png
 rustshot full --active --cursor
 rustshot record     # record via portal picker (system audio on)
-rustshot record --no-audio   # silent; --mic adds microphone; --capsule keeps capsule visible
+rustshot record --no-audio   # silent; --mic adds microphone
 rustshot record --monitor   # monitors only; --window windows only
 rustshot record --stop      # stop the recording in progress
 rustshot update --check     # check GitHub Releases for a newer version
@@ -391,4 +391,4 @@ Tarball install: `./uninstall.sh` removes the binary, the
 authorization desktop file, the icon, and the kglobalaccel link. Deb
 install: `sudo apt remove rustshot`. Restore the Print binding to
 your previous screenshot tool manually in System Settings → Shortcuts.
-- Discord low recording mode: options toggle or `record_low_mode = true` / CLI `record --discord`; 5s auto-stop, 1080p30, 10Mbps H.264+AAC (~6.4MB, 20MB cap with size watchdog), live countdown/size in capsule.
+- Discord low recording mode: options toggle or `record_low_mode = true` / CLI `record --discord`; 5s auto-stop, 1080p30, 10Mbps H.264+AAC (~6.4MB, 20MB cap with size watchdog), live countdown/size in the tray tooltip.
